@@ -31,7 +31,7 @@ use Notcurses::Native::Test::Headless;
 # sizes), so this file pins behaviour and catches the moving case; the
 # exact proof is the AddressSanitizer driver, xxt/01-asan-copy-cells.
 #
-# Every other check pins the behaviour copy_cells had before the fix:
+# The other checks cover the cell-copy contract:
 # the cell's styles and channels travel with it, empty cells take the
 # source's base cell, wide glyphs keep their continuation, out-of-bounds
 # source cells are skipped, and clusters too long for the shim's inline
@@ -116,10 +116,38 @@ sub utf8-ready(Map $run) {
 			~ 'unavailable); the copy_cells scenarios need one.';
 }
 
+# An installed pack may contain the older symbol with different semantics.
+my $symbol = run-headless-script($prelude ~ q:to/RAKU/);
+	my $plane = plane(1);
+	try {
+		CATCH {
+			default {
+				.rethrow unless .message.contains(
+				    "Cannot locate symbol 'notcurses_native_copy_cells_v2'");
+				report 'v2', 'missing';
+			}
+		}
+		Notcurses::Native::Plane::notcurses_native_copy_cells_v2(
+		    $plane, $plane, 0, 0, 0, 0, 0, 0);
+		report 'v2', 'ready';
+	}
+	notcurses_stop($nc);
+	RAKU
+if ($symbol<results><v2> // '') eq 'missing' {
+	plan 1;
+	if $require-shim {
+		flunk "required shim at '$resolved' lacks notcurses_native_copy_cells_v2";
+	} else {
+		skip "shim at '$resolved' predates the whole-glyph copy contract (missing v2)", 1;
+	}
+	done-testing;
+	exit 0;
+}
+
 # Scribble freed memory in the child, so a stale read shows as garbage.
 my %scribble = MallocScribble => '1', MALLOC_PERTURB_ => '165';
 
-plan 5;
+plan 7;
 
 subtest 'B2: a long base cluster survives source-pool growth (src != dst)' => {
 	plan 6;
@@ -302,6 +330,133 @@ subtest 'wide glyphs, ZWJ sequences and out-of-bounds cells behave as before' =>
 	is %r<rc-oob>, '0', 'an out-of-bounds tail answers 0';
 	is %r<oob>, 'a|b|Z|Z|Z', 'in-bounds cells copy, out-of-bounds ones are skipped';
 	is %r<stop>, '0', 'notcurses_stop succeeds afterwards';
+};
+
+subtest 'copy preserves whole glyphs at both rectangle edges' => {
+	plan 11;
+	my $run = run-headless-script($prelude ~ q:to/RAKU/);
+	use Notcurses::Native::Cell;
+	my &copy = &Notcurses::Native::Plane::notcurses_native_copy_cells_v2;
+	sub raw($plane, $x) {
+		my $c = Nccell.new;
+		my $read = ncplane_at_yx_cell($plane, 0, $x, $c);
+		LEAVE nccell_release($plane, $c);
+		die "read failed at $x" if $read < 0;
+		(nccell_extended_gcluster($plane, $c), nccell_cols($c), $c.stylemask, $c.channels)
+	}
+	sub row($plane, $from, $length) {
+		(^$length).map({ raw($plane, $from + $_) }).eager.List
+	}
+	sub seeded() {
+		my $dst = plane(6);
+		ncplane_putstr_yx($dst, 0, 0, 'ZZZZZZ');
+		$dst
+	}
+	sub yes($value) { $value ?? 'yes' !! 'no' }
+
+	my $src = plane(6);
+	ncplane_set_base($src, ' ', NCSTYLE_ITALIC, BASE-CHANNELS);
+	ncplane_set_styles($src, NCSTYLE_BOLD);
+	ncplane_set_channels($src, FILL-CHANNELS);
+	my $width = ncplane_putstr_yx($src, 0, 0, '界');
+	die "unexpected native allocation $width" unless $width == 1 || $width == 2;
+	ncplane_putstr_yx($src, 0, $width, '0');
+	my $dst = seeded();
+	ncplane_set_styles($dst, NCSTYLE_UNDERLINE);
+	ncplane_set_channels($dst, FILL-CHANNELS);
+	my $rc = copy($src, $dst, 0, 0, 0, 1, 1, $width + 2);
+	report 'active', yes(ncplane_styles($dst) == NCSTYLE_UNDERLINE
+	    && ncplane_channels($dst) == FILL-CHANNELS);
+	report 'full', yes($rc == 0 && row($src, 0, $width + 1) eqv row($dst, 1, $width + 1));
+	report 'base', yes(raw($dst, $width + 2) eqv (' ', 1, NCSTYLE_ITALIC, BASE-CHANNELS));
+	report 'neighbor', raw($dst, $width + 3)[0];
+
+	$dst = seeded();
+	copy($src, $dst, 0, 0, 0, 2, 1, 1);
+	report 'right-cut', yes(raw($dst, 2)[0] eq ($width == 2 ?? 'Z' !! '界')
+	    && raw($dst, 3)[0] eq 'Z');
+	$dst = seeded();
+	copy($src, $dst, 0, 1, 0, 2, 1, $width);
+	report 'left-cut', yes($width == 2
+	    ?? raw($dst, 2)[0] eq 'Z' && raw($dst, 3)[0] eq '0'
+	    !! raw($dst, 2)[0] eq '0');
+
+	$dst = seeded();
+	ncplane_putstr_yx($dst, 0, 0, '界');
+	ncplane_putstr_yx($dst, 0, 3, '界');
+	my @left = row($dst, 0, $width);
+	my @right = row($dst, 3, $width);
+	my $ascii = plane(4);
+	ncplane_putstr_yx($ascii, 0, 0, 'abcd');
+	copy($ascii, $dst, 0, 0, 0, 1, 1, 3);
+	report 'dst-cuts', yes($width == 2
+	    ?? row($dst, 0, 2) eqv @left.List && row($dst, 3, 2) eqv @right.List
+	        && raw($dst, 2)[0] eq 'b'
+	    !! raw($dst, 0)[0] eq '界' && raw($dst, 3)[0] eq 'c');
+
+	$dst = seeded();
+	ncplane_putstr_yx($dst, 0, 0, '界');
+	my @before = row($dst, 0, 6);
+	copy($src, $dst, 0, 0, 0, 1, 1, $width);
+	report 'wide-conflict', yes($width == 2
+	    ?? row($dst, 0, 6) eqv @before.List
+	    !! raw($dst, 1)[0] eq '界');
+
+	$dst = seeded();
+	copy($ascii, $dst, 0, -1, 0, -2, 1, 8);
+	report 'negative', (^6).map({ raw($dst, $_)[0] }).join;
+	report 'stop', notcurses_stop($nc);
+	RAKU
+	clean-exit($run, 'whole glyph copies');
+	utf8-ready($run);
+	my %r = $run<results>;
+	is %r<full>, 'yes', 'native allocation, styles, channels and literal zero transfer';
+	is %r<active>, 'yes', 'destination active styles and channels stay intact';
+	is %r<base>, 'yes', 'true vacancy takes the source base and its attributes';
+	is %r<neighbor>, 'Z', 'right neighbor outside the full rectangle stays intact';
+	is %r<right-cut>, 'yes', 'source head cut at the right is skipped';
+	is %r<left-cut>, 'yes', 'source continuation cut at the left is skipped';
+	is %r<dst-cuts>, 'yes', 'destination glyphs across both edges stay intact';
+	is %r<wide-conflict>, 'yes', 'a wide write touching a protected glyph is skipped';
+	is %r<negative>, 'bcdZZZ', 'negative and oversized coordinates clip without moving the cursor';
+};
+
+subtest 'same-plane horizontal overlap keeps the original glyphs' => {
+	plan 4;
+	my $run = run-headless-script($prelude ~ q:to/RAKU/);
+	my $src = plane(8);
+	sub seed() {
+		ncplane_erase($src);
+		ncplane_set_base($src, ' ', NCSTYLE_ITALIC, BASE-CHANNELS);
+		ncplane_set_styles($src, NCSTYLE_BOLD);
+		ncplane_set_channels($src, FILL-CHANNELS);
+		my $width = ncplane_putstr_yx($src, 0, 1, '界');
+		ncplane_putstr_yx($src, 0, 1 + $width, FILL);
+		$width
+	}
+	sub moved($from, $to, $len) {
+		my @original = (^( $len - 1 )).map({ cell($src, 0, $from + $_) }).eager.List;
+		my $rc = notcurses_native_copy_cells($src, $src, 0, $from, 0, $to, 1, $len);
+		my @actual = (^( $len - 1 )).map({ cell($src, 0, $to + $_) }).eager.List;
+		$rc == 0 && @actual eqv @original
+		    && cell($src, 0, $to + $len - 1) eqv (' ', NCSTYLE_ITALIC, BASE-CHANNELS)
+		    ?? 'yes' !! 'no'
+	}
+	my $width = seed();
+	report 'left', moved(1, 0, $width + 2);
+	$width = seed();
+	report 'right', moved(1, 2, $width + 2) if $width == 1;
+	if $width == 2 {
+		# Move this glyph by two columns, so that the destination's left
+		# edge does not already protect its continuation.
+		report 'right', moved(1, 3, $width + 2);
+	}
+	report 'stop', notcurses_stop($nc);
+	RAKU
+	clean-exit($run, 'overlapping copies');
+	utf8-ready($run);
+	is $run<results><left>, 'yes', 'left shift preserves the source and base sequence';
+	is $run<results><right>, 'yes', 'right shift preserves the source and base sequence';
 };
 
 subtest 'the binding keeps its exported signature' => {

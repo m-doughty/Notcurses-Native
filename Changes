@@ -1,6 +1,9 @@
 Revision history for Notcurses::Native
 
 {{$NEXT}}
+    - Copy whole native glyphs within clipped rectangles. Preserve glyphs
+      crossing the destination edges and fill only vacant source spans
+      from the base. Expose a versioned shim entry for runtime detection.
     - BUGFIX: [2026-11-22] installing on Windows from PowerShell 7 failed
       with "Cannot find an overload for ExtractToDirectory", then
       "Prebuilt archive missing expected lib: libnotcurses.dll". The

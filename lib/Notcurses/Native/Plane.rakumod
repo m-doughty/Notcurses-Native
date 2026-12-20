@@ -5,43 +5,26 @@ use Notcurses::Native::Str :DEFAULT, :INTERNAL;
 
 unit module Notcurses::Native::Plane;
 
-# 128 bindings. The printf family is implemented in Raku (see the
+# The printf family is implemented in Raku (see the
 # foot of this file): notcurses's versions are variadic.
 
-#|( Batched per-cell copy from C<$src> to C<$dst>: copies a
-    C<$rows × $cols> rectangle starting at (src-y, src-x) in the
-    source plane to (dst-y, dst-x) in the destination, substituting
-    the source plane's base cell when the source cell has an empty
-    glyph (matches notcurses's own C<ncplane_at_yx> behaviour).
+#|( Copy a rectangle of native cells between planes, allowing overlap.
 
-    This is the C-side port of Selkie::Widget::ViewportedCardList's
-    historical Raku per-cell merge loop. ncplane_mergedown looks
-    like a one-call replacement but composites at absolute pile
-    coordinates (not at the scroll-translated dst we need), so the
-    actual loop has to live somewhere — putting it in C avoids
-    paying the Raku NativeCall tax 5+ times per cell. For a typical
-    chat with 5 visible cards × 5 widget planes × ~3000 cells, that
-    drops ~75,000 NativeCall trips per render to one.
+    On updated shims, clip the rectangle to both planes.
+    Copy whole text glyphs with their native widths, styles and colour channels.
+    Notcurses resets image quadrant occupancy bits when writing text.
+    Preserve the destination plane's active styles and channels.
+    Skip continuations and heads cut by either source edge.
+    Preserve destination glyphs that cross either effective destination edge.
+    Fill genuinely vacant spans from the source base when it fits.
+    Skip empty bases and glyphs that begin with tab or newline.
 
-    Lives in C<libnotcurses_native_shim>, compiled by
-    Build.rakumod's !try-compile-shim (see that method's docs for
-    when this lib exists vs. when callers must fall back). Returns
-    0 on success; negative results from C<ncplane_at_yx_cell>
-    (cells out of bounds) are skipped silently same as the Raku
-    loop did. Returns -1 only if copying a grapheme cluster longer
-    than 127 bytes needs memory that cannot be allocated (cells
-    already copied stay copied). C<$src> and C<$dst> may be the
-    same plane.
-
-    Every cluster is copied into shim-owned memory before the next
-    notcurses call, so nothing is read through a pointer into an
-    egcpool that the copy itself may have grown. Shims built before
-    0.6.7 held such pointers — the source's base-cell cluster for
-    the whole copy, and each cell's cluster across its own write
-    when C<$src> and C<$dst> are the same plane — and read freed
-    memory once the pool grew; t/37 and xxt/01-asan-copy-cells pin
-    the fix. Call C<ensure-shim-loadable> before the first call in
-    a process. )
+    Call C<ensure-shim-loadable> before the first call in a process.
+    Returns 0 on success.
+    Returns -1 for null planes or native read or write failures.
+    Writes completed before a failure remain in place.
+    Consumers that require the whole-glyph contract should resolve the
+    package-scoped C<notcurses_native_copy_cells_v2> binding and symbol. )
 sub notcurses_native_copy_cells(
 	NcplaneHandle $src,
 	NcplaneHandle $dst,
@@ -51,6 +34,17 @@ sub notcurses_native_copy_cells(
 	--> int32
 )
 	is native(&shim-lib) is export { * }
+
+# The separate symbol lets callers detect an older shim at runtime.
+our sub notcurses_native_copy_cells_v2(
+	NcplaneHandle $src,
+	NcplaneHandle $dst,
+	int32 $src-y, int32 $src-x,
+	int32 $dst-y, int32 $dst-x,
+	uint32 $rows, uint32 $cols
+	--> int32
+)
+	is native(&shim-lib) { * }
 
 #|( Reserve process-wide ownership of the terminal restore guard for
     C<$owner-token>. Tokens are caller-generated, process-unique,

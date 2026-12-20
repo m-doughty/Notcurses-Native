@@ -66,6 +66,7 @@
  */
 #define _GNU_SOURCE
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -750,15 +751,8 @@ int64_t notcurses_native_abi_value(size_t i) {
 /*
  * An EGC copied out of a plane's egcpool into storage the shim owns.
  *
- * Why this exists: nccell_extended_gcluster() answers a pointer INTO
- * the plane's egcpool whenever the cluster is longer than the four
- * bytes a cell stores inline, and the pool is a realloc'd buffer. Any
- * later stash into the same pool can move it, and a pointer taken
- * before the move then reads freed memory. copy_cells stashes into the
- * source pool constantly (every ncplane_at_yx_cell duplicates the cell
- * it reads) and, when src == dst, stashes into it on every write too,
- * so it must never hold a pool pointer across another notcurses call.
- * Every cluster is copied here first and the pool reference released.
+ * nccell_extended_gcluster() can point into a reallocatable egcpool.
+ * Copy the bytes before staging a pooled cell on the destination plane.
  *
  * Clusters that fit `inline_buf` (almost all of them — a long one is a
  * base letter under a stack of combining marks, or a ZWJ emoji
@@ -813,32 +807,197 @@ static const char* notcurses_native_egc_copy_take(
     return b->heap;
 }
 
+/* Clip in request coordinates, before adding the signed plane origins.
+ * Native coordinates must fit int and must never take the -1 cursor sentinel. */
+static int64_t copy_axis(int src, int dst, unsigned len,
+                         unsigned src_dim, unsigned dst_dim, int64_t* start) {
+    int64_t lo = 0;
+    if (src < 0) lo = -(int64_t)src;
+    if ((int64_t)dst + lo < 0) lo = -(int64_t)dst;
+    int64_t hi = len;
+    int64_t src_end = src_dim;
+    int64_t dst_end = dst_dim;
+    if (src_end > (int64_t)INT_MAX + 1) src_end = (int64_t)INT_MAX + 1;
+    if (dst_end > (int64_t)INT_MAX + 1) dst_end = (int64_t)INT_MAX + 1;
+    if (hi > src_end - src) hi = src_end - src;
+    if (hi > dst_end - dst) hi = dst_end - dst;
+    *start = lo;
+    return hi;
+}
+
+/* The edge glyphs cannot be changed by any write allowed by these bounds.
+ * Read once per row, before writing. Walk over continuations using the
+ * actual native metadata, including rows with a clipped head at column 0. */
+static int copy_row_bounds(struct ncplane* dst, int y, int64_t* left, int64_t* right) {
+    while (*left < *right) {
+        nccell edge = NCCELL_TRIVIAL_INITIALIZER;
+        int bytes = ncplane_at_yx_cell(dst, y, (int)*left, &edge);
+        bool continuation = nccell_wide_right_p(&edge);
+        nccell_release(dst, &edge);
+        if (bytes < 0) return -1;
+        if (!continuation) break;
+        ++*left;
+    }
+    for (int64_t x = *right - 1; x >= *left; --x) {
+        nccell edge = NCCELL_TRIVIAL_INITIALIZER;
+        int bytes = ncplane_at_yx_cell(dst, y, (int)x, &edge);
+        bool continuation = nccell_wide_right_p(&edge);
+        unsigned width = nccell_cols(&edge);
+        nccell_release(dst, &edge);
+        if (bytes < 0) return -1;
+        if (continuation) continue;
+        if (x + width > *right) *right = x;
+        break;
+    }
+    return 0;
+}
+
+static int copy_put_cell(struct ncplane* src, struct ncplane* dst, int y, int x,
+                         const nccell* cell, int bytes,
+                         struct notcurses_native_egc_copy* storage) {
+    // Inline cells are independent of the pool. For same-plane writes,
+    // ncplane_putc_yx copies out the EGC before mutating the framebuffer.
+    if (bytes <= 4 || src == dst) {
+        return ncplane_putc_yx(dst, y, x, cell) < 0 ? -1 : 0;
+    }
+    const char* egc = notcurses_native_egc_copy_take(
+        storage, nccell_extended_gcluster(src, cell));
+    if (!egc) return -1;
+    nccell output = NCCELL_TRIVIAL_INITIALIZER;
+    int loaded = nccell_load(dst, &output, egc);
+    int ret = -1;
+    if (loaded == bytes) {
+        output.width = cell->width;
+        output.stylemask = cell->stylemask;
+        output.channels = cell->channels;
+        ret = ncplane_putc_yx(dst, y, x, &output) < 0 ? -1 : 0;
+    }
+    nccell_release(dst, &output);
+    return ret;
+}
+
+struct copy_read {
+    nccell cell;
+    int bytes;
+};
+
+static struct copy_read copy_read_at(struct ncplane* src, int y, int x) {
+    struct copy_read result = { NCCELL_TRIVIAL_INITIALIZER, 0 };
+    result.bytes = ncplane_at_yx_cell(src, y, x, &result.cell);
+    return result;
+}
+
 /*
- * Copy `rows × cols` cells from `src` starting at (src_y, src_x)
- * to `dst` starting at (dst_y, dst_x). Empty source cells take the
- * source plane's base cell content (matching the per-cell behaviour
- * of ncplane_at_yx), so e.g. a Border's interior empty cells carry
- * the theme background through the copy.
- *
- * `src` and `dst` may be the same plane.
- *
- * Returns 0 on success. Negative ncplane_at_yx_cell results (cells
- * out of bounds) are skipped silently — same as the Raku loop. If
- * the source's base cell cannot be read, empty cells are left
- * unwritten, which is what an empty base cell does anyway.
- *
- * Returns -1 only when copying a cluster longer than
- * NOTCURSES_NATIVE_EGC_INLINE - 1 bytes needs heap memory that cannot
- * be allocated; cells already written stay written.
- *
- * Every cluster is copied out of the source egcpool before the next
- * notcurses call (see struct notcurses_native_egc_copy), and each
- * ncplane_at_yx_cell duplicate is released before the write. Earlier
- * versions held the base cell's pool pointer for the whole copy and
- * wrote each cell straight from its pool pointer; both read freed
- * memory once the pool grew (the base case on any source whose base
- * cell holds a long cluster, the write case whenever src == dst).
+ * Copy whole native glyphs within the effective rectangle. Empty source
+ * slots take the source's base. Destination glyphs crossing either edge
+ * are protected, even against a source write that spans multiple columns.
  */
+int notcurses_native_copy_cells_v2(
+    struct ncplane* src,
+    struct ncplane* dst,
+    int src_y, int src_x,
+    int dst_y, int dst_x,
+    unsigned rows, unsigned cols
+) {
+    if (!src || !dst) return -1;
+    unsigned src_rows, src_cols, dst_rows, dst_cols;
+    ncplane_dim_yx(src, &src_rows, &src_cols);
+    ncplane_dim_yx(dst, &dst_rows, &dst_cols);
+    int64_t top, left;
+    int64_t bottom = copy_axis(src_y, dst_y, rows, src_rows, dst_rows, &top);
+    int64_t right = copy_axis(src_x, dst_x, cols, src_cols, dst_cols, &left);
+    if (top >= bottom || left >= right) return 0;
+
+    // Vertical overlap uses memmove order. For horizontal overlap a single
+    // row snapshot holds owned pool offsets, even if a write erases a source
+    // glyph or grows the pool. This allocation is absent from viewport copies.
+    struct copy_read* snapshot = NULL;
+    if (src == dst && src_y == dst_y &&
+        (int64_t)src_x + right > (int64_t)dst_x + left &&
+        (int64_t)dst_x + right > (int64_t)src_x + left) {
+        if ((uint64_t)(right - left) > SIZE_MAX / sizeof(*snapshot)) return -1;
+        snapshot = malloc((size_t)(right - left) * sizeof(*snapshot));
+        if (!snapshot) return -1;
+    }
+
+    struct notcurses_native_egc_copy storage;
+    notcurses_native_egc_copy_init(&storage);
+    nccell base = NCCELL_TRIVIAL_INITIALIZER;
+    int base_bytes = 0;
+    int ret = ncplane_base(src, &base);
+    if (ret == 0) {
+        const char* egc = nccell_extended_gcluster(src, &base);
+        // These are commands to ncplane_putc_yx, not fixed-size glyphs.
+        if (egc[0] != '\t' && egc[0] != '\n') base_bytes = (int)strlen(egc);
+    }
+    for (int64_t i = 0; i < bottom - top && ret == 0; ++i) {
+        int64_t row = src == dst && dst_y > src_y ? bottom - 1 - i : top + i;
+        int sy = (int)(src_y + row);
+        int dy = (int)(dst_y + row);
+        int64_t dst_left = dst_x + left;
+        int64_t dst_right = dst_x + right;
+        if (copy_row_bounds(dst, dy, &dst_left, &dst_right) < 0) {
+            ret = -1;
+            break;
+        }
+        int64_t snapshot_end = left;
+        if (snapshot) {
+            while (snapshot_end < right && ret == 0) {
+                struct copy_read read = copy_read_at(src, sy, (int)(src_x + snapshot_end));
+                snapshot[snapshot_end++ - left] = read;
+                if (read.bytes < 0) ret = -1;
+            }
+        }
+
+        for (int64_t c = left; c < right && ret == 0;) {
+            struct copy_read read = snapshot ? snapshot[c - left] :
+                copy_read_at(src, sy, (int)(src_x + c));
+            const nccell* cell = &read.cell;
+            int bytes = read.bytes;
+            int64_t dx = dst_x + c;
+            unsigned advance = bytes > 0 ? nccell_cols(cell) : 1;
+            if (bytes == 0 && !nccell_wide_right_p(cell)) {
+                cell = &base;
+                bytes = base_bytes;
+            }
+            unsigned width = nccell_cols(cell);
+            if (bytes < 0) {
+                ret = -1;
+            } else if (bytes > 0 && dx >= dst_left && dx + width <= dst_right) {
+                const char first = nccell_extended_gcluster(src, cell)[0];
+                // A wide base may fill a vacant span, but must not cover
+                // source content or a continuation in the following slots.
+                bool fits = first != '\t' && first != '\n';
+                if (read.bytes == 0) {
+                    for (unsigned j = 1; j < width && fits; ++j) {
+                        struct copy_read next = snapshot ? snapshot[c + j - left] :
+                            copy_read_at(src, sy, (int)(src_x + c + j));
+                        if (next.bytes < 0) ret = -1;
+                        fits = next.bytes == 0 && !nccell_wide_right_p(&next.cell);
+                        if (!snapshot) nccell_release(src, &next.cell);
+                    }
+                }
+                if (fits) {
+                    ret = copy_put_cell(src, dst, dy, (int)dx, cell, bytes, &storage);
+                    advance = width;
+                }
+            }
+            if (!snapshot) nccell_release(src, &read.cell);
+            c += advance;
+        }
+
+        if (snapshot) {
+            for (int64_t c = left; c < snapshot_end; ++c) {
+                nccell_release(src, &snapshot[c - left].cell);
+            }
+        }
+    }
+    nccell_release(src, &base);
+    notcurses_native_egc_copy_fini(&storage);
+    free(snapshot);
+    return ret;
+}
+
 int notcurses_native_copy_cells(
     struct ncplane* src,
     struct ncplane* dst,
@@ -846,82 +1005,7 @@ int notcurses_native_copy_cells(
     int dst_y, int dst_x,
     unsigned rows, unsigned cols
 ) {
-    struct notcurses_native_egc_copy base_copy;
-    struct notcurses_native_egc_copy cell_copy;
-    notcurses_native_egc_copy_init(&base_copy);
-    notcurses_native_egc_copy_init(&cell_copy);
-    int ret = 0;
-
-    /* The base cell is needed for the whole copy, so own its cluster
-     * outright and hand the pool its duplicate back straight away. */
-    const char* base_egc      = NULL;
-    uint16_t    base_styles   = 0;
-    uint64_t    base_channels = 0;
-    {
-        nccell base = NCCELL_TRIVIAL_INITIALIZER;
-        if (ncplane_base(src, &base) == 0) {
-            base_egc      = notcurses_native_egc_copy_take(
-                &base_copy, nccell_extended_gcluster(src, &base));
-            base_styles   = base.stylemask;
-            base_channels = base.channels;
-            if (base_egc == NULL) {
-                ret = -1;
-            }
-        }
-        nccell_release(src, &base);
-    }
-
-    for (unsigned r = 0; ret == 0 && r < rows; r++) {
-        for (unsigned c = 0; c < cols; c++) {
-            nccell cell = NCCELL_TRIVIAL_INITIALIZER;
-            int bytes = ncplane_at_yx_cell(
-                src,
-                src_y + (int)r,
-                src_x + (int)c,
-                &cell
-            );
-            if (bytes < 0) {
-                continue;
-            }
-            const char* egc = nccell_extended_gcluster(src, &cell);
-
-            const char* write_egc;
-            uint16_t    write_styles;
-            uint64_t    write_channels;
-            if (egc == NULL || egc[0] == '\0') {
-                write_egc      = base_egc;
-                write_styles   = base_styles;
-                write_channels = base_channels;
-            } else {
-                write_egc      = notcurses_native_egc_copy_take(&cell_copy, egc);
-                write_styles   = cell.stylemask;
-                write_channels = cell.channels;
-                if (write_egc == NULL) {
-                    nccell_release(src, &cell);
-                    ret = -1;
-                    break;
-                }
-            }
-            /* `egc` is dead from here on: the release below, and the
-             * write into dst when dst == src, may move the pool. */
-            nccell_release(src, &cell);
-
-            if (write_egc != NULL && write_egc[0] != '\0') {
-                ncplane_set_styles(dst, write_styles);
-                ncplane_set_channels(dst, write_channels);
-                ncplane_putstr_yx(
-                    dst,
-                    dst_y + (int)r,
-                    dst_x + (int)c,
-                    write_egc
-                );
-            }
-        }
-    }
-
-    notcurses_native_egc_copy_fini(&cell_copy);
-    notcurses_native_egc_copy_fini(&base_copy);
-    return ret;
+    return notcurses_native_copy_cells_v2(src, dst, src_y, src_x, dst_y, dst_x, rows, cols);
 }
 
 /* ------------------------------------------------------------------
