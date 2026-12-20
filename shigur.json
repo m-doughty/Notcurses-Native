@@ -1,10 +1,15 @@
 {
   "name": "Notcurses::Native",
   "auto-scan-packages": false,
+  "badges": [
+    "github-actions/ci.yml"
+  ],
   "readme-from-pod": {
     "filename": "docs/Readme.rakudoc"
   },
   "ci": {
+    "// timeout": "slowest ci.yml lane is verify-macos-x86_64 at timeout-minutes 310; 3 attempts x 310 min plus 1h queueing",
+    "timeout": 59400,
     "required-workflows": [
       {
         "workflow": "ci.yml",
@@ -70,13 +75,20 @@
         "file": "BINARY_TAG",
         "inputs": [
           "NOTCURSES_FORK",
-          "Build.rakumod",
+          "BinaryRecipe.rakumod",
           "scripts/ci",
           "resources/third-party.json",
           "resources/licenses",
-          ".github/workflows",
+          ".github/workflows/release.yml",
+          ".github/workflows/_build-linux-glibc.yml",
+          ".github/workflows/_build-linux-musl.yml",
+          ".github/workflows/_build-macos.yml",
+          ".github/workflows/_build-windows.yml",
+          ".github/workflows/_release-publish.yml",
           ".github/actions",
-          "scripts/release"
+          "scripts/release",
+          ".gitattributes",
+          "src"
         ]
       },
       {
@@ -85,8 +97,11 @@
         "workflow": "release.yml",
         "ref-file": "BINARY_TAG",
         "event": "push",
-        "jobs": [],
-        "timeout": 21600,
+        "jobs": [
+          "publish / publish"
+        ],
+        "// timeout": "critical path build-macos (210) then publish (20) = 230 min; x3 attempts (retries share the budget) + 1h queueing",
+        "timeout": 45000,
         "poll": 30
       },
       {
@@ -155,7 +170,7 @@
           "--ext=.rakutest",
           "-r",
           "-e",
-          "raku -Ilib -It/lib",
+          "raku -Ilib",
           "xt/"
         ]
       }

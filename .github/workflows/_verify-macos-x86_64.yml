@@ -50,6 +50,7 @@ env:
 
 jobs:
   verify:
+    timeout-minutes: 310
     runs-on: macos-15
     strategy:
       fail-fast: false

@@ -249,7 +249,9 @@ fi
 # it, installs fall back to a cross-machine mtime comparison that
 # always thinks the dist's source is newer than the packed shim
 # and recompiles (or, toolchain-less, warns and drops to the slow
-# per-cell path).
+# per-cell path). The shim and sidecar names and the source hashed
+# here are fixed in BinaryRecipe.rakumod (!shim-filename,
+# !shim-sidecar-filename, !shim-source).
 sha256sum src/notcurses_native_shim.c | awk '{print $1}' \
   > bundle/libnotcurses_native_shim.so.srchash
 

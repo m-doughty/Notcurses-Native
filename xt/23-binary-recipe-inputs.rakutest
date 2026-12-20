@@ -1,0 +1,28 @@
+use v6.d;
+use Test;
+
+# The binary-tag stage in shigur.json lists the files the prebuilt packs are
+# made from. A release reuses the published packs only when none of them
+# changed since the commit the binary tag points at, and the release tool
+# refuses an input that is missing from either commit it compares. Several
+# inputs live under .github/, which the distribution does not ship, so this
+# check is a repository check and lives in xt/; t/51 pins the part that ships
+# (the recipe is listed and Build.rakumod is not).
+
+my IO::Path $root = $?FILE.IO.parent.parent.absolute.IO;
+
+my $config = Rakudo::Internals::JSON.from-json($root.add('shigur.json').slurp);
+my @stages = ($config<pipeline><prepare> // []).grep({
+	$_ ~~ Associative && ($_<id> // '') eq 'binary-tag'
+});
+my @inputs = @stages ?? (@stages[0]<inputs> // []).list !! ();
+
+plan 3 + @inputs;
+
+is @stages.elems, 1, 'shigur.json has one binary-tag stage';
+ok @inputs.elems > 0, 'and it lists recipe inputs';
+is @inputs.unique.elems, @inputs.elems, 'each input is listed once';
+
+for @inputs -> Str $input {
+	ok $root.add($input).e, "recipe input $input exists";
+}

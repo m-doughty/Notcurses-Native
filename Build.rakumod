@@ -1,3 +1,16 @@
+# Load the binary recipe (see "Where the binary recipe lives" below) from
+# this file's own directory, never the current one: zef runs this file from
+# wherever it unpacked the dist, and the tests load it from theirs.
+BEGIN {
+	my IO::Path $recipe = $?FILE.IO.sibling('BinaryRecipe.rakumod');
+	unless $recipe.e {
+		die "❌ BinaryRecipe.rakumod is missing: Build.rakumod expects it "
+		  ~ "beside itself, at {$recipe.absolute}. The two files ship "
+		  ~ "together; install from a complete copy of the distribution.";
+	}
+	EVALFILE $recipe.absolute;
+}
+
 #| Build.rakumod for Notcurses::Native.
 #|
 #| Two paths, tried in order:
@@ -86,8 +99,8 @@
 #|
 #|   * glibc lanes are built in manylinux_2_28 containers
 #|     (`quay.io/pypa/manylinux_2_28_{x86_64,aarch64}`, RHEL 8-era,
-#|     glibc 2.28 floor — see the $MIN-GLIBC constant). On systems
-#|     with older glibc the prebuilt libnotcurses / ffmpeg libs
+#|     glibc 2.28 floor — see $MIN-GLIBC in BinaryRecipe.rakumod).
+#|     On systems with older glibc the prebuilt libnotcurses / ffmpeg libs
 #|     load but die at first symbol use with "GLIBC_2.xx not found".
 #|     Build detects this via `ldd --version` and short-circuits to
 #|     the CMake source build before the download even happens.
@@ -102,66 +115,32 @@
 #|     declared support level, which Alpine 3.13+ satisfies). musl
 #|     vs glibc is selected by the slug-map key — `!detect-libc`
 #|     probes for `/lib/ld-musl-*.so.1` on disk.
+#|
+#| Where the binary recipe lives:
+#|
+#|   BinaryRecipe.rakumod, beside this file, holds what the prebuilt
+#|   packs are built to agree with: where they are published and what
+#|   each platform's archive is called (the slug map), the glibc
+#|   floor, and the perf shim's file names, sidecar source and compile
+#|   command. Its role is composed into this class, so those methods
+#|   are called on Build like any other. shigur.json lists that file,
+#|   not this one, among the binary tag's recipe inputs: a change there
+#|   cuts a new binary tag and rebuilds every pack; a change here
+#|   ships against the packs already published. Anything a pack has to
+#|   change with belongs over there.
 
-class Build {
+class Build does BinaryRecipe {
 
 	# --- Constants ------------------------------------------------------
-
-	constant $DEFAULT-BASE-URL =
-		'https://github.com/m-doughty/Notcurses-Native/releases/download';
+	#
+	# The release URL, the glibc floor and the platform slug map are pack
+	# facts: they live in BinaryRecipe.rakumod.
 
 	# Source-built Windows DLLs retain ordinary MSYS2 runtime dependencies,
 	# unlike release archives whose dependency closure is self-contained.
 	# Keep that provenance beside the staged libraries so runtime loading can
 	# select the corresponding Win32 search contract in a fresh process.
 	constant $SOURCE-BUILD-MARKER = '.notcurses-native-source-build';
-
-	# Minimum glibc the prebuilt Linux archives are compatible with.
-	# The CI workflow builds inside manylinux_2_28 containers (RHEL 8
-	# baseline, glibc 2.28); libnotcurses + sibling ffmpeg dylibs only
-	# reference GLIBC_2.28-or-older versioned symbols, so they load
-	# on every glibc Linux distro under active maintenance in 2026
-	# (RHEL 8+ / Ubuntu 18.10+ / Debian 10+). Bump in lockstep with
-	# the manylinux baseline if we ever rebase onto manylinux_2_34
-	# (RHEL 9, glibc 2.34).
-	constant $MIN-GLIBC = v2.28;
-
-	# Map (platform key) → platform slug used in release artefact
-	# filenames + cache paths.
-	#
-	# Key shape:
-	#   * non-Linux: "<os>-<hardware>"           (e.g. "darwin-arm64")
-	#   * Linux:     "<os>-<hardware>-<libc>"    (e.g. "linux-x86_64-musl")
-	# `!detect-libc` only inspects the libc on Linux; everywhere else
-	# the key is just `os-hardware`.
-	#
-	# macOS x86_64 is built on an arm64 GHA runner under Rosetta 2
-	# (GitHub's `macos-13` native-x86_64 runner is deprecated and
-	# arm64-with-Rosetta is the long-lived option); clang under
-	# Rosetta emits ordinary x86_64 Mach-O that runs natively on real
-	# Intel Macs and Hackintoshes. macOS x86_64 deployment target is
-	# pinned at 10.15 (Catalina) so the artefact loads on every Intel
-	# Mac Apple supports back to ~2012 hardware.
-	#
-	# Linux glibc lanes use manylinux_2_28 (RHEL 8, glibc 2.28 floor);
-	# musl lanes use alpine:3.20 (musl 1.2.5 headers, 1.20+ runtime
-	# floor).
-	# Typed `Str` so missing-key lookups return the Str type object
-	# (not Any), which satisfies `detect-platform`'s `--> Str` return
-	# constraint and lets `without $plat { ... }` fire for any
-	# genuinely-novel platform combo we don't ship binaries for.
-	my Str %PLATFORM-SLUGS =
-		'darwin-arm64'          => 'macos-arm64',
-		'darwin-x86_64'         => 'macos-x86_64',
-		'linux-x86_64-glibc'    => 'linux-x86_64-glibc',
-		'linux-x86_64-musl'     => 'linux-x86_64-musl',
-		'linux-aarch64-glibc'   => 'linux-aarch64-glibc',
-		'linux-aarch64-musl'    => 'linux-aarch64-musl',
-		'win32-x86_64'          => 'windows-x86_64',
-		'win32-aarch64'         => 'windows-arm64',
-		'mswin32-x86_64'        => 'windows-x86_64',
-		'mswin32-aarch64'       => 'windows-arm64',
-	;
 
 	# --- Entry point ----------------------------------------------------
 
@@ -200,21 +179,21 @@ class Build {
 			return True;
 		}
 
-		# Guard: prebuilt Linux archives are built on ubuntu-22.04
-		# (glibc $MIN-GLIBC). On older glibc the downloaded libs load
-		# but die at first symbol use with "GLIBC_2.xx not found".
-		# Detect here and fall back to CMake source build before the
-		# download even happens.
+		# Guard: prebuilt Linux archives are built in manylinux_2_28
+		# containers (glibc floor: !min-glibc, BinaryRecipe.rakumod). On
+		# older glibc the downloaded libs load but die at first symbol
+		# use with "GLIBC_2.xx not found". Detect here and fall back to
+		# CMake source build before the download even happens.
 		if !$force-source && $plat.ends-with('-glibc') {
 			my Version $have = self!detect-glibc-version;
-			if $have.defined && $have cmp $MIN-GLIBC == Less {
+			if $have.defined && $have cmp self!min-glibc == Less {
 				if $binary-only {
 					die "NOTCURSES_NATIVE_BINARY_ONLY=1 set but system "
 					  ~ "glibc $have is older than prebuilt target "
-					  ~ "$MIN-GLIBC ($plat / $binary-tag).";
+					  ~ "{self!min-glibc} ($plat / $binary-tag).";
 				}
 				note "⚠️  System glibc $have is older than prebuilt "
-				   ~ "target $MIN-GLIBC — falling back to source build "
+				   ~ "target {self!min-glibc} — falling back to source build "
 				   ~ "to avoid runtime loader errors.";
 				self!compile-from-source($dist-path, $stage);
 				say "✅ Compiled Notcurses from vendored source → $stage.";
@@ -340,7 +319,7 @@ class Build {
 		my Str $artifact = self!artifact-name($plat);
 		my IO::Path $cache-dir = self!cache-dir($binary-tag);
 		my IO::Path $cached = $cache-dir.add($artifact);
-		my Str $base-url = %*ENV<NOTCURSES_NATIVE_BINARY_URL> // $DEFAULT-BASE-URL;
+		my Str $base-url = %*ENV<NOTCURSES_NATIVE_BINARY_URL> // self!default-base-url;
 		my Str $url = "$base-url/$binary-tag/$artifact";
 
 		unless $cached.e {
@@ -378,9 +357,30 @@ class Build {
 		True;
 	}
 
-	method !artifact-name(Str $plat --> Str) {
-		my Str $archive-ext = $plat.starts-with('windows') ?? 'zip' !! 'tar.gz';
-		"notcurses-$plat.$archive-ext";
+	#| The environment for the Windows PowerShell child that unpacks a zip:
+	#| the caller's, without PSModulePath. Installed from a PowerShell 7
+	#| prompt (or a CI step whose shell is pwsh), the build inherits
+	#| PowerShell 7's module path, and Windows PowerShell 5.1 then loads
+	#| PowerShell 7's copy of the Archive module, whose Expand-Archive
+	#| calls a .NET overload 5.1 does not have ("Cannot find an overload
+	#| for ExtractToDirectory"). With the variable absent, 5.1 builds its
+	#| own default path. Variable names are case-insensitive on Windows.
+	method zip-extract-env(%env --> Hash) {
+		%env.grep({ .key.lc ne 'psmodulepath' }).Hash;
+	}
+
+	#| The command that unpacks a zip into a directory with Windows
+	#| PowerShell. Errors are made terminating, because Expand-Archive's
+	#| are not by default and PowerShell would exit 0 after one. A single
+	#| quote in a path is doubled, which is how a single-quoted PowerShell
+	#| string spells it.
+	method zip-extract-command(IO() $archive, IO() $dest --> List) {
+		my &quoted = { "'" ~ $^path.Str.subst("'", "''", :g) ~ "'" };
+		(
+			'powershell', '-NoProfile', '-NonInteractive', '-Command',
+			q[$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath ]
+				~ quoted($archive) ~ ' -DestinationPath ' ~ quoted($dest) ~ ' -Force',
+		).List;
 	}
 
 	method !extract-archive(IO::Path $archive, IO::Path $dest) {
@@ -398,8 +398,8 @@ class Build {
 			# and bombs with "Cannot connect to D: resolve failed".
 			# Expand-Archive has no such quirk and is available on
 			# every Windows we support.
-			my $rc = run 'powershell', '-NoProfile', '-Command',
-				"Expand-Archive -LiteralPath '$archive' -DestinationPath '$dest' -Force";
+			my $rc = run |self.zip-extract-command($archive, $dest),
+				:env(self.zip-extract-env(%*ENV));
 			die "❌ Failed to extract $archive." unless $rc.exitcode == 0;
 		}
 		else {
@@ -1394,9 +1394,10 @@ class Build {
 	# --- Shared helpers -------------------------------------------------
 
     #| Look up the prebuilt-archive slug for the current platform. Returns
-    #| the slug string when the key is in %PLATFORM-SLUGS, otherwise an
-    #| undefined `Str` type object (NOT `Any`) so callers can use
-    #| `without $plat { ... }` to fall through to the source build.
+    #| the slug string when the key is in the slug map (%PLATFORM-SLUGS,
+    #| in BinaryRecipe.rakumod), otherwise an undefined `Str` type object
+    #| (NOT `Any`) so callers can use `without $plat { ... }` to fall
+    #| through to the source build.
     #|
     #| `:os` / `:hardware` / `:libc` default to live system probes
     #| (`$*KERNEL.name.lc`, `$*KERNEL.hardware.lc`, `detect-libc`) so
@@ -1408,7 +1409,7 @@ class Build {
 		Str :$libc     = self.detect-libc(:$os),
 		--> Str
 	) {
-		%PLATFORM-SLUGS{self.detect-platform-key(:$os, :$hardware, :$libc)} // Str
+		self!platform-slugs{self.detect-platform-key(:$os, :$hardware, :$libc)} // Str
 	}
 
     #| The exact key `detect-platform` looked up — surfaced so the
@@ -1426,10 +1427,11 @@ class Build {
 		$libc ?? "$os-$hardware-$libc" !! "$os-$hardware"
 	}
 
-    #| Sorted list of all keys in %PLATFORM-SLUGS, so the unknown-platform
-    #| diagnostic can show the user which platforms ARE supported.
+    #| Sorted list of all keys in the slug map (BinaryRecipe.rakumod), so
+    #| the unknown-platform diagnostic can show the user which platforms
+    #| ARE supported.
 	method known-platform-keys(--> List) {
-		%PLATFORM-SLUGS.keys.sort.List
+		self!platform-slugs.keys.sort.List
 	}
 
     #| Detect the system C library on Linux. Probe order:
@@ -1495,8 +1497,10 @@ class Build {
         from. The CI lanes that produce those archives
         (.github/workflows/_build-{macos,windows}.yml and
         scripts/ci/build-linux-{glibc,musl}.sh) compile
-        src/notcurses_native_shim.c with the same flags this
-        method uses and write the sidecar next to it. When the
+        src/notcurses_native_shim.c with the same link model this
+        method uses (!shim-compile-command, in BinaryRecipe.rakumod
+        with the shim, sidecar and source names this method reads)
+        and write the sidecar next to it. When the
         staged sidecar matches the shim source
         this dist ships, this method short-circuits — so users
         installing a prebuilt never hit the compile path and
@@ -1519,7 +1523,10 @@ class Build {
         under <cache>/shims/<src-sha256>.<ext>, so a
         toolchain-equipped machine compiles at most once per
         (shim source, binary tag) even though !extract-archive
-        wipes the stage dir on every install.
+        wipes the stage dir on every install. The binary tag stands
+        in for the compile flags, which no sidecar records: they are
+        in BinaryRecipe.rakumod, a binary-tag recipe input, so
+        changing them cuts a new tag and with it a fresh cache.
 
         FALLBACK: when a prebuilt is unavailable (unknown platform
         / source-build path), or when this Build.rakumod is shipping
@@ -1533,9 +1540,9 @@ class Build {
 		my Str $ext = $os ~~ /darwin/ ?? 'dylib'
 		           !! $*DISTRO.is-win ?? 'dll'
 		           !! 'so';
-		my IO::Path $shim = $stage.add("libnotcurses_native_shim.$ext");
-		my IO::Path $sidecar = $stage.add("libnotcurses_native_shim.$ext.srchash");
-		my Str $src = "$dist-path/src/notcurses_native_shim.c";
+		my IO::Path $shim = $stage.add(self!shim-filename($ext));
+		my IO::Path $sidecar = $stage.add(self!shim-sidecar-filename($ext));
+		my Str $src = self!shim-source($dist-path);
 
 		return unless $src.IO.e;
 
@@ -1671,51 +1678,10 @@ class Build {
 		my IO::Path $tmp = $stage.add("libnotcurses_native_shim.$*PID.tmp.$ext");
 		LEAVE { try $tmp.unlink if $tmp.e }
 
-		my @cmd = do given $os {
-			when /darwin/ {
-				# -headerpad_max_install_names: reserve generous load-
-				# command padding so any future install_name_tool -id
-				# call (e.g. moving the shim to an absolute staged
-				# path) doesn't fail with "larger updated load
-				# commands do not fit". Note: !rewrite-macos-install-
-				# names explicitly skips the shim today — this is
-				# belt-and-braces for future relocators.
-				'cc', '-O2', '-dynamiclib', '-fPIC',
-				'-Wl,-headerpad_max_install_names',
-				'-install_name', "\@loader_path/libnotcurses_native_shim.dylib",
-				'-undefined', 'dynamic_lookup',
-				"-I$inc",
-				'-o', $tmp.Str, $src;
-			}
-			when /win/ {
-				# Link against the import lib found above. Windows DLL
-				# search at runtime finds libnotcurses-core.dll as a
-				# sibling in the same staged dir.
-				'cc', '-O2', '-shared',
-				"-I$inc",
-				'-o', $tmp.Str, $src,
-				$import-lib;
-			}
-			default {
-				# Linux: explicit link against the staged
-				# libnotcurses-core, RPATH '$ORIGIN' so at runtime
-				# the shim resolves its NEEDED entry to its own
-				# sibling (our patched libnotcurses-core.so).
-				# Mirror Vips-Native's shim-build pattern. An
-				# earlier version used `-Wl,--unresolved-symbols=
-				# ignore-in-shared-libs` to defer to runtime; that
-				# flag only suppresses errors from shared-lib deps
-				# we link against, not from our own object file's
-				# undefined references to notcurses symbols — so
-				# ld correctly rejected the link.
-				'cc', '-O2', '-shared', '-fPIC',
-				"-I$inc",
-				"-L$stage", '-lnotcurses-core',
-				'-Wl,-soname,libnotcurses_native_shim.so',
-				"-Wl,-rpath,\$ORIGIN",
-				'-o', $tmp.Str, $src;
-			}
-		};
+		# The command is a pack fact (the build lanes compile the packed shim
+		# with the same link model), so it lives in BinaryRecipe.rakumod.
+		my @cmd = self!shim-compile-command($os, :$inc, :$src, :$tmp, :$stage,
+		                                    :$import-lib);
 
 		my $rc = run |@cmd, :out, :err;
 		my $err = $rc.err.slurp(:close);

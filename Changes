@@ -1,6 +1,41 @@
 Revision history for Notcurses::Native
 
 {{$NEXT}}
+    - BUGFIX: [2026-11-22] installing on Windows from PowerShell 7 failed
+      with "Cannot find an overload for ExtractToDirectory", then
+      "Prebuilt archive missing expected lib: libnotcurses.dll". The
+      build unpacks the prebuilt zip with Windows PowerShell 5.1, which
+      inherited PowerShell 7's PSModulePath and loaded PowerShell 7's
+      Archive module. The build now runs the extraction without
+      PSModulePath, so 5.1 uses its own modules. Installs from cmd or an
+      MSYS2 shell were not affected.
+    - BUGFIX: [2026-11-22] a failed zip extraction now stops the build
+      with "Failed to extract". Expand-Archive's errors are not
+      terminating, so PowerShell exited 0 and the build went on to
+      report a missing library instead. Paths containing a single quote
+      are quoted correctly.
+    - CI: [2026-11-22] the windows-x86_64 verify lane also installs from
+      PowerShell 7. It only installed from an MSYS2 shell before, which
+      is why the failure above reached a consumer first.
+    - MAINT: [2026-11-22] the build script is split in two. The parts
+      the prebuilt binary packs are built to agree with moved from
+      Build.rakumod into BinaryRecipe.rakumod beside it: where the packs
+      are published and what each platform's archive is called, the
+      oldest glibc the Linux packs load on, and the perf shim's file
+      names, sidecar and compile command. Build.rakumod loads the recipe
+      from its own directory. Nothing changes for users: an install
+      downloads, verifies, unpacks and stages exactly as before.
+    - MAINT: [2026-11-22] the release recipe inputs are narrower.
+      shigur.json's binary-tag stage lists BinaryRecipe.rakumod instead
+      of Build.rakumod, so a release that changes only install-time code
+      (download, checksum, extraction, staging, the source build) reuses
+      the published binary packs instead of rebuilding every one. t/51
+      pins which build methods belong on each side and that the build
+      script finds its recipe wherever it runs from; xt/23 checks that
+      every recipe input exists.
+    - MAINT: [2026-11-22] prepare r21 binaries
+      (binaries-notcurses-3.0.17-r21), the first built with this layout,
+      from the same notcurses fork commit and shim source as r20.
 
 0.8.1  2026-11-17T20:57:00Z
     - Update the patched notcurses fork with memory-safety, allocation,

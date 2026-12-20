@@ -28,6 +28,7 @@ permissions:
 
 jobs:
   publish:
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     # Tag-triggered runs only. A workflow_dispatch used to publish too —
     # useful when dispatch was the release path, but it means "validate

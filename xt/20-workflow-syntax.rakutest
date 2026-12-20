@@ -9,12 +9,20 @@ use Test;
 my IO::Path $workflow-dir = $*PROGRAM.parent.parent
 	.child('.github').child('workflows');
 
+# Each lane checks the prebuilt DLL closure once per prebuilt install. The
+# x86_64 lane installs the prebuilt twice, from the MSYS2 shell and from
+# PowerShell 7, so it checks twice.
+my %prebuilt-checks =
+	'_verify-windows-x86_64.yml' => 2,
+	'_verify-windows-arm64.yml'  => 1;
+
 for <_verify-windows-x86_64.yml _verify-windows-arm64.yml> -> Str $name {
 	my Str $workflow = $workflow-dir.child($name).slurp;
 	is $workflow.match(
 		/ 'verify-windows-loader.ps1 -Mode prebuilt' /,
 		:g,
-	).elems, 1, "$name selects prebuilt mode exactly once";
+	).elems, %prebuilt-checks{$name},
+		"$name selects prebuilt mode once per prebuilt install";
 	is $workflow.match(
 		/ 'verify-windows-loader.ps1 -Mode source' /,
 		:g,

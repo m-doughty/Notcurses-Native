@@ -1,0 +1,194 @@
+use v6.d;
+use Test;
+
+# Build.rakumod, the dist's build script, is split in two. BinaryRecipe.rakumod
+# beside it holds what the prebuilt binary packs are built to agree with, and
+# it, not Build.rakumod, is a recipe input of the binary-tag stage in
+# shigur.json. A release reuses the published packs whenever no input changed
+# since the commit the binary tag points at. Pack-facing code that drifts back
+# into Build.rakumod could therefore ship without new packs, and install-time
+# code that drifts into the recipe rebuilds every pack for nothing. This file
+# pins the boundary from both sides, the shigur.json listing, and that
+# Build.rakumod finds the recipe beside itself wherever it is loaded from: zef
+# requires it by absolute path from a working directory of its own, and the
+# tests EVALFILE it at BEGIN time.
+
+# Build.rakumod is the `build` script, not a provided module, so it is loaded
+# the way the other Build tests load it.
+BEGIN EVALFILE $*PROGRAM.parent.parent.child('Build.rakumod').absolute;
+
+plan 6;
+
+# Found from this file, never from the working directory: the child processes
+# below run elsewhere.
+my IO::Path $root   = $?FILE.IO.parent.parent.absolute.IO;
+my IO::Path $build  = $root.add('Build.rakumod');
+my IO::Path $recipe = $root.add('BinaryRecipe.rakumod');
+
+# What a pack is built to agree with. The recipe defines exactly these.
+my Set $recipe-methods = set <
+	default-base-url min-glibc platform-slugs artifact-name
+	shim-source shim-filename shim-sidecar-filename shim-compile-command
+>;
+
+# What acts on a pack once it is published: download, checksum, extraction
+# (with the zip pair), alias normalisation, staging, platform detection, the
+# source build, and the shim's freshness check and cache.
+my @install-private = <
+	try-prebuilt expected-sha sha256 extract-archive reset-stage
+	remove-stage-entry stage-binary-tag staged-lib-dir mark-source-build
+	cleanup-old-stages cache-dir cache-base binary-tag detect-glibc-version
+	notcurses-fork-pin ensure-notcurses-source git-rev-parse-head
+	compile-from-source rewrite-macos-install-names find-lib find-lib-walk
+	check-toolchain try-compile-shim
+>;
+my @install-public = <
+	build detect-platform detect-platform-key known-platform-keys detect-libc
+	zip-extract-env zip-extract-command normalize-alias-chains
+	source-build-env cmake-configure-args fresh-cmake-build-dir
+>;
+
+# The role as declared, before composition: its own method tables.
+my $role = BinaryRecipe.^candidates[0];
+my Set $role-methods =
+	set(|$role.^private_method_table.keys, |$role.^method_table.keys);
+
+subtest 'shigur.json lists the recipe, not Build.rakumod, as a binary-tag input' => {
+	plan 5;
+	my $config = Rakudo::Internals::JSON.from-json($root.add('shigur.json').slurp);
+	my @stages = ($config<pipeline><prepare> // []).grep({
+		$_ ~~ Associative && ($_<id> // '') eq 'binary-tag'
+	});
+	is @stages.elems, 1, 'there is one binary-tag stage';
+	my @inputs = @stages ?? (@stages[0]<inputs> // []).list !! ();
+	is (@stages ?? @stages[0]<type> !! ''), 'tag', 'and it is a tag stage';
+	ok @inputs.first(* eq 'BinaryRecipe.rakumod').defined,
+		'BinaryRecipe.rakumod is one of its recipe inputs';
+	nok @inputs.first(* eq 'Build.rakumod').defined,
+		'Build.rakumod is not, so install-time changes reuse the packs';
+	ok $recipe.f, 'the recipe ships beside Build.rakumod';
+};
+
+subtest 'Build composes the recipe' => {
+	plan 2;
+	does-ok Build.new, BinaryRecipe, 'Build does BinaryRecipe';
+	is Build.^roles.map(*.^name).grep('BinaryRecipe').elems, 1,
+		'composed once';
+};
+
+subtest 'the pack-facing methods come from the recipe' => {
+	plan 1 + $recipe-methods.elems;
+	is-deeply $role-methods, $recipe-methods,
+		'the recipe defines exactly the pack-facing methods';
+	for $recipe-methods.keys.sort -> Str $name {
+		my $method = Build.^find_private_method($name);
+		is ($method.defined ?? $method.package.^name !! '(missing)'),
+			'BinaryRecipe', "!$name on Build is the recipe's";
+	}
+};
+
+subtest 'the install-time methods come from Build.rakumod, not the recipe' => {
+	plan 2 * (@install-private + @install-public);
+	for @install-private -> Str $name {
+		my $method = Build.^find_private_method($name);
+		is ($method.defined ?? $method.package.^name !! '(missing)'),
+			'Build', "!$name is Build.rakumod's";
+		nok $role-methods{$name}, "!$name is not in the recipe";
+	}
+	for @install-public -> Str $name {
+		my $method = Build.^find_method($name);
+		is ($method.defined ?? $method.package.^name !! '(missing)'),
+			'Build', "$name is Build.rakumod's";
+		nok $role-methods{$name}, "$name is not in the recipe";
+	}
+};
+
+# A second copy of a pack fact in Build.rakumod would silently diverge from the
+# recipe's, so Build.rakumod must not declare or spell out any of them. These
+# read the source, like t/25 and t/44: a duplicate is a text property.
+subtest 'Build.rakumod keeps no copy of the pack facts' => {
+	plan 6;
+	my Str $src = $build.slurp;
+	nok $src ~~ / 'constant' \s+ '$DEFAULT-BASE-URL' /,
+		'no release URL constant';
+	nok $src.contains('github.com/m-doughty/Notcurses-Native/releases'),
+		'no release URL literal';
+	nok $src ~~ / 'constant' \s+ '$MIN-GLIBC' /, 'no glibc floor constant';
+	nok $src ~~ / '%PLATFORM-SLUGS' \s* '=' /, 'no platform slug map';
+	nok $src.contains("'-dynamiclib'") || $src.contains('-soname,libnotcurses_native_shim'),
+		'no shim compile flags';
+	nok $src.contains('.$ext.srchash'), 'no sidecar file name';
+};
+
+# Each child runs a fresh raku in a working directory of the test's choosing
+# and loads Build.rakumod by the path given, as zef does.
+sub run-raku(Str $code, IO::Path :$cwd! --> Hash) {
+	my $proc = run $*EXECUTABLE.absolute, '-e', $code,
+		:cwd($cwd.absolute), :out, :err;
+	my Str $out = $proc.out.slurp(:close);
+	my Str $err = $proc.err.slurp(:close);
+	%(exitcode => $proc.exitcode, signal => $proc.signal, :$out, :$err);
+}
+
+# zef's own quoting of the file it requires.
+sub quoted(IO::Path $path --> Str) {
+	"'" ~ $path.absolute.trans(["'"] => ["\\'"]) ~ "'";
+}
+
+sub remove-tree(IO::Path $path) {
+	if $path.d && !$path.l {
+		remove-tree($_) for $path.dir;
+		$path.rmdir;
+	}
+	elsif $path.e || $path.l {
+		$path.unlink;
+	}
+}
+
+subtest 'Build.rakumod loads its recipe from beside itself, from anywhere' => {
+	plan 4;
+	my IO::Path $scratch = $*TMPDIR.add(
+		"notcurses-recipe-load-{$*PID}-{(^1_000_000).pick}");
+	LEAVE { remove-tree($scratch) if $scratch.e }
+
+	# A working directory holding a decoy recipe that dies if it is loaded.
+	my IO::Path $elsewhere = $scratch.add('elsewhere');
+	$elsewhere.mkdir;
+	$elsewhere.add('BinaryRecipe.rakumod').spurt(
+		"die 'decoy recipe loaded from the working directory';\n");
+
+	# A copy of Build.rakumod with no recipe beside it.
+	my IO::Path $alone = $scratch.add('alone');
+	$alone.mkdir;
+	$build.copy($alone.add('Build.rakumod'));
+
+	my Str $probe = q[print ::('Build').^roles.map(*.^name).join(','), '|',
+		::('Build').new.detect-platform(:os<darwin>, :hardware<arm64>)];
+
+	# zef: `require '<absolute path>'`, run from a directory of its own.
+	my %zef = run-raku("require {quoted($build)}; $probe", :cwd($elsewhere));
+	ok %zef<exitcode> == 0 && %zef<signal> == 0
+		&& %zef<out> eq 'BinaryRecipe|macos-arm64',
+		'required by absolute path from another directory, it loads the real recipe'
+		or diag "exit {%zef<exitcode>} signal {%zef<signal>}\nout: {%zef<out>}\nerr: {%zef<err>}";
+
+	# The tests: EVALFILE at BEGIN time, here by a path relative to the cwd.
+	my Str $relative = $root.basename ~ '/Build.rakumod';
+	my %eval = run-raku("BEGIN EVALFILE '$relative'; $probe",
+		:cwd($root.parent));
+	ok %eval<exitcode> == 0 && %eval<signal> == 0
+		&& %eval<out> eq 'BinaryRecipe|macos-arm64',
+		'EVALFILEd by a relative path, it loads the real recipe'
+		or diag "exit {%eval<exitcode>} signal {%eval<signal>}\nout: {%eval<out>}\nerr: {%eval<err>}";
+
+	# Away from its recipe it stops, naming the file, even though the working
+	# directory (the dist root) holds a recipe it could have picked up.
+	my %missing = run-raku("require {quoted($alone.add('Build.rakumod'))}; $probe",
+		:cwd($root));
+	ok %missing<exitcode> != 0 && %missing<signal> == 0,
+		'without its recipe it fails to load'
+		or diag "exit {%missing<exitcode>} signal {%missing<signal>}\nout: {%missing<out>}";
+	ok %missing<err>.contains('BinaryRecipe.rakumod is missing'),
+		'and says which file is missing'
+		or diag "err: {%missing<err>}";
+};

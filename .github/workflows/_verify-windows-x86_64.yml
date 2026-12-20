@@ -19,6 +19,7 @@ env:
 
 jobs:
   verify:
+    timeout-minutes: 30
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -81,6 +82,20 @@ jobs:
       # runner has no console.
       - name: prove6 (prebuilt path)
         run: prove6 --verbose -I lib t
+
+      # The install above ran from the job's msys2 shell. This one runs from
+      # PowerShell 7, which is what a user at a Windows prompt and most
+      # consumers' workflows use. The build unpacks the prebuilt zip with
+      # Windows PowerShell 5.1, and from PowerShell 7 it inherits a module
+      # path that made 5.1 load the wrong Archive module and fail. Nothing
+      # here exercised that until a consumer's workflow hit it.
+      - name: zef install from PowerShell 7 (prebuilt path)
+        shell: pwsh
+        run: zef install --/test --force-install .
+
+      - name: Full DLL closure loads after the PowerShell 7 install
+        shell: pwsh
+        run: ./scripts/ci/verify-windows-loader.ps1 -Mode prebuilt
 
       - name: zef install (source-build path)
         env: { NOTCURSES_NATIVE_BUILD_FROM_SOURCE: '1' }

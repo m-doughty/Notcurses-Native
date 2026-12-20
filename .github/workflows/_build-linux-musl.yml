@@ -39,6 +39,7 @@ on:
 jobs:
   build:
     name: build-linux-${{ inputs.arch }}-musl
+    timeout-minutes: 30
     runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
     steps:
       - uses: actions/checkout@v6

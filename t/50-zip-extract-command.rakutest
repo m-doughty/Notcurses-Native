@@ -1,0 +1,66 @@
+use Test;
+
+# Build.rakumod is the build script, not a provided module, so it is
+# EVALFILE'd at BEGIN time (the same access pattern as the other Build tests).
+BEGIN EVALFILE $*PROGRAM.parent.parent.child('Build.rakumod').absolute;
+
+# Windows zip extraction runs Windows PowerShell 5.1's Expand-Archive. When
+# the dist is installed from PowerShell 7, the build inherits PowerShell 7's
+# PSModulePath, 5.1 loads PowerShell 7's Archive module, and extraction dies
+# with "Cannot find an overload for ExtractToDirectory". Worse, that error
+# is not terminating, so PowerShell exited 0 and the build carried on to a
+# misleading "archive missing expected lib". These are pure checks of the
+# command and environment the build hands to `run`, so they hold on every
+# platform; the real extraction is exercised by the Windows CI lane that
+# installs from PowerShell 7.
+
+my $b = Build.new;
+
+plan 4;
+
+subtest 'PSModulePath is dropped, whatever its case' => {
+	plan 6;
+	for <PSModulePath PSMODULEPATH psmodulepath> -> $name {
+		my %env = PATH => 'C:\\bin', SystemRoot => 'C:\\Windows', $name => 'C:\\ps7\\Modules';
+		my %out = $b.zip-extract-env(%env);
+		nok %out{$name}:exists, "$name is removed";
+		is-deeply %out, %(PATH => 'C:\\bin', SystemRoot => 'C:\\Windows'),
+			"everything else survives without $name";
+	}
+}
+
+subtest 'an environment without it is passed through unchanged' => {
+	plan 3;
+	my %env = PATH => '/usr/bin', HOME => '/home/someone', EMPTY => '';
+	my %out = $b.zip-extract-env(%env);
+	is-deeply %out, %env, 'same keys and values';
+	is-deeply $b.zip-extract-env(%()), %(), 'an empty environment stays empty';
+	%out<PATH> = 'changed';
+	is %env<PATH>, '/usr/bin', 'the result is a copy, not the caller\'s hash';
+}
+
+subtest 'the command stops on the first error and names both paths' => {
+	plan 6;
+	my @cmd = $b.zip-extract-command('C:\\dl\\pack.zip'.IO, 'C:\\stage\\r1'.IO);
+	is @cmd[0], 'powershell', 'Windows PowerShell is the interpreter';
+	ok @cmd.first('-NoProfile'), 'no user profile is loaded';
+	ok @cmd.first('-NonInteractive'), 'it cannot stop to prompt';
+	my $script = @cmd.tail;
+	ok $script.starts-with(q[$ErrorActionPreference = 'Stop';]),
+		'errors are terminating, so a failed extraction exits non-zero';
+	ok $script.contains(q[-LiteralPath 'C:\\dl\\pack.zip']), 'the archive is a literal path';
+	ok $script.contains(q[-DestinationPath 'C:\\stage\\r1' -Force]), 'the destination is quoted';
+}
+
+subtest 'awkward paths are quoted safely' => {
+	plan 4;
+	my $script = $b.zip-extract-command(
+		q[C:\\Users\\O'Brien\\my packs\\p.zip].IO, q[C:\\it's here\\$stage; x].IO,
+	).tail;
+	ok $script.contains(q[-LiteralPath 'C:\\Users\\O''Brien\\my packs\\p.zip']),
+		'a single quote in the archive path is doubled, spaces are kept';
+	ok $script.contains(q[-DestinationPath 'C:\\it''s here\\$stage; x' -Force]),
+		'a quote, a dollar and a semicolon in the destination stay inside the string';
+	is $script.comb("'").elems % 2, 0, 'quotes are balanced';
+	is $b.zip-extract-command('a.zip'.IO, 'd'.IO).elems, 5, 'five arguments, the script last';
+}

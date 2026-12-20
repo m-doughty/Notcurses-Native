@@ -114,6 +114,7 @@ env:
 jobs:
   build:
     name: build-macos-${{ inputs.arch }}
+    timeout-minutes: 210
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
@@ -517,7 +518,9 @@ jobs:
       # Compile the perf shim into the bundle so users installing the
       # prebuilt archive don't need a C toolchain to get the fast path.
       # See src/notcurses_native_shim.c for what's in it; mirrors
-      # Build.rakumod's !try-compile-shim flags. -undefined dynamic_lookup
+      # !shim-compile-command in BinaryRecipe.rakumod (which
+      # Build.rakumod's !try-compile-shim runs), plus the deployment
+      # target. -undefined dynamic_lookup
       # defers the notcurses symbols to runtime (resolved against the
       # libnotcurses-core.dylib already in this same bundle, loaded by
       # Notcurses::Native at startup).
@@ -594,7 +597,9 @@ jobs:
           # cross-machine mtime comparison that always thinks the
           # dist's source is newer than the packed shim and
           # recompiles (or, toolchain-less, warns and drops to the
-          # slow per-cell path).
+          # slow per-cell path). The shim and sidecar names and the
+          # source hashed here are fixed in BinaryRecipe.rakumod
+          # (!shim-filename, !shim-sidecar-filename, !shim-source).
           shasum -a 256 src/notcurses_native_shim.c | awk '{print $1}' \
             > bundle/libnotcurses_native_shim.dylib.srchash
 
