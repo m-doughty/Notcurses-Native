@@ -14,4 +14,4 @@
 # Lines starting with `#` and blank lines are ignored. Keys are
 # case-sensitive; `url=` and `sha=` are required.
 url=https://github.com/m-doughty/notcurses.git
-sha=cd27fd8578cd990cf0bd44a9332e5d2891122a35
+sha=ecc94103fe541984922cd62c3dcb2d043c7f5526

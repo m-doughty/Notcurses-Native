@@ -1,6 +1,8 @@
 Revision history for Notcurses::Native
 
 {{$NEXT}}
+    - Prepare r22 binaries with a notcurses update that handles pile allocation
+      failures and corrects framebuffer accounting.
     - Copy whole native glyphs within clipped rectangles. Preserve glyphs
       crossing the destination edges and fill only vacant source spans
       from the base. Expose a versioned shim entry for runtime detection.
