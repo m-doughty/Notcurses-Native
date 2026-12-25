@@ -21,10 +21,9 @@ use Notcurses::Native;
 # extraction runs Build.normalize-alias-chains afterwards — the r15
 # Linux packs shipped libnotcurses-core.so and .so.3 as two real files,
 # so "tar preserves the archive's symlinks" is only as good as the
-# packing lane. Linux ld.so happens to dedupe by SONAME, masking the
-# dual-image bug there — the invariant is enforced on every POSIX
-# platform anyway so a macOS regression can't hide behind a green
-# Linux run.
+# packing lane. An explicit library path on Linux can also load a
+# second file with the same SONAME. The aliases must converge on one
+# file on both platforms.
 
 if $*DISTRO.is-win {
 	plan 1;

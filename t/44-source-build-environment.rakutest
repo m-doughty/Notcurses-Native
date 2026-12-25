@@ -120,7 +120,7 @@ sub keg-pkgconfig(IO::Path $prefix --> Str) {
 my Str $SEP = $*DISTRO.path-sep;
 my Str $DIR = $*SPEC.dir-sep;
 
-plan 10;
+plan 11;
 
 # --- 1. Mach-O header parsing ---------------------------------------
 
@@ -403,7 +403,7 @@ subtest 'build-rpath-dirs: every absolute, existing LIBRARY_PATH dir, once' => {
 	is-deeply $b.build-rpath-dirs(%(LIBRARY_PATH => "$semi$SEP$deps"), :!windows),
 		($deps.Str,), 'a dir whose name holds the CMake list separator never reaches the list';
 
-	my @args = $b.cmake-configure-args('/src', '/src/build',
+	my @args = $b.cmake-configure-args('/src', '/src/build', :os<darwin>,
 		:rpath-dirs($b.build-rpath-dirs(%(LIBRARY_PATH => "$deps$SEP$other"), :!windows)));
 	is @args.grep(*.starts-with('-DCMAKE_BUILD_RPATH=')).elems, 1,
 		'wired into the configure line as one argument';
@@ -413,17 +413,74 @@ subtest 'build-rpath-dirs: every absolute, existing LIBRARY_PATH dir, once' => {
 
 subtest 'cmake-configure-args: the release option set, run paths only when needed' => {
 	plan 6;
-	my @args = $b.cmake-configure-args('/src/nc', '/src/nc/build');
+	my @args = $b.cmake-configure-args('/src/nc', '/src/nc/build', :os<darwin>);
 	is-deeply @args[^5], ('cmake', '-B', '/src/nc/build', '-S', '/src/nc'),
 		'build and source dirs';
 	ok @args.first('-DUSE_MULTIMEDIA=ffmpeg').defined, 'multimedia is asked for';
 	ok @args.first('-DCMAKE_BUILD_TYPE=Release').defined, 'release build';
 	nok @args.first(*.starts-with('-DCMAKE_BUILD_RPATH')).defined,
 		'no run-path argument when there is nothing to pin';
-	@args = $b.cmake-configure-args('/src/nc', '/src/nc/build', :rpath-dirs('/a',));
+	@args = $b.cmake-configure-args('/src/nc', '/src/nc/build', :os<darwin>, :rpath-dirs('/a',));
 	is @args.tail, '-DCMAKE_BUILD_RPATH=/a', 'a single dir';
 	is @args.grep(*.starts-with('-DUSE_MULTIMEDIA')).elems, 1,
 		'adding run paths leaves the multimedia option alone';
+};
+
+subtest 'Linux configures a sibling run path and keeps external link directories' => sub {
+	plan ($*DISTRO.is-win ?? 1 !! 6);
+	my IO::Path $root = scratch-dir('linux-install-rpath');
+	LEAVE remove-tree($root);
+	my IO::Path $vendor = $root.add('vendor');
+	my IO::Path $build = $root.add('build');
+	my IO::Path $vendor-lib = $vendor.add('lib');
+	my IO::Path $external = $root.add('vendor-deps');
+	.mkdir for $vendor, $build, $vendor-lib, $external;
+	my @args = $b.cmake-configure-args($vendor.Str, $build.Str, :os<linux>);
+	is-deeply @args.grep(*.contains('RPATH')).List,
+		('-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON',
+		 '-DCMAKE_INSTALL_RPATH=$ORIGIN',
+		 '-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON'),
+		'with no explicit dependencies, only the sibling search path is explicit';
+
+	# Test the Unix paths and symlinks that the Linux branch consumes.
+	return if $*DISTRO.is-win;
+	my IO::Path $external-through-vendor = $vendor.add('external-link');
+	my IO::Path $vendor-through-external = $root.add('vendor-link');
+	my IO::Path $relay = $root.add('relay');
+	my IO::Path $stable = $root.add('stable');
+	$external.symlink($external-through-vendor);
+	$vendor-lib.symlink($vendor-through-external);
+	$external-through-vendor.symlink($relay);
+	$external.symlink($stable);
+	@args = $b.cmake-configure-args($vendor.Str, $build.Str, :os<linux>,
+		:rpath-dirs('', $vendor.Str, $vendor-lib.Str, $external-through-vendor.Str,
+		            $external.resolve.Str, $vendor-through-external.Str, $build.Str,
+		            $vendor.add('..', 'vendor-deps').Str, $relay.Str, $stable.Str));
+	is-deeply @args.grep(*.contains('RPATH')).List,
+		('-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON',
+		 '-DCMAKE_INSTALL_RPATH=$ORIGIN;' ~ $external.resolve.Str ~ ';' ~ $stable.Str,
+		 '-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON'),
+		'project-dependent paths resolve externally and stable aliases keep their spelling';
+
+	for ':' => 'colon', ';' => 'semicolon' -> $delimiter {
+		my IO::Path $target = $root.add('lib' ~ $delimiter.key ~ 'deps');
+		my IO::Path $alias = $vendor.add($delimiter.value ~ '-link');
+		$target.mkdir;
+		$target.symlink($alias);
+		throws-like {
+			$b.cmake-configure-args($vendor.Str, $build.Str, :os<linux>,
+				:rpath-dirs($alias.Str,));
+		}, X::AdHoc, :message(/ 'Cannot encode' .* 'Linux run path' /),
+			"a resolved path containing a {$delimiter.value} fails with a run path diagnostic";
+
+		my IO::Path $outside-alias = $root.add($delimiter.value ~ '-link');
+		$target.symlink($outside-alias);
+		@args = $b.cmake-configure-args($vendor.Str, $build.Str, :os<linux>,
+			:rpath-dirs($outside-alias.Str,));
+		is @args.first(*.starts-with('-DCMAKE_INSTALL_RPATH=')),
+			'-DCMAKE_INSTALL_RPATH=$ORIGIN;' ~ $outside-alias.Str,
+			"an external alias containing no {$delimiter.value} keeps its spelling";
+	}
 };
 
 # --- 6. Fresh configure ----------------------------------------------

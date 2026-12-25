@@ -5,7 +5,7 @@ use Test;
 BEGIN EVALFILE $*PROGRAM.parent.parent.child('Build.rakumod').absolute;
 
 # What t/44 pins as pure logic, proven against a real CMake and C
-# compiler with two throwaway projects:
+# compiler with throwaway projects:
 #
 #   1. Stale configure state. A configure that finds the wrong library
 #      and then fails to link leaves that find in CMakeCache.txt; the
@@ -14,7 +14,10 @@ BEGIN EVALFILE $*PROGRAM.parent.parent.child('Build.rakumod').absolute;
 #   2. Run paths. A shared library linked against a dependency whose
 #      prefix is on LIBRARY_PATH gets no run path for it, and fails to
 #      load — until build-rpath-dirs' directories go in as
-#      CMAKE_BUILD_RPATH (cmake-configure-args).
+#      the explicit CMake run path (cmake-configure-args).
+#   3. On Linux, a staged library must load its staged core even if
+#      the old build tree is still present. Keep external dependencies
+#      reachable through the install run path.
 #
 # Each part checks the broken behaviour first (the control), so a CMake
 # that ever stops behaving that way shows up here rather than letting
@@ -31,6 +34,7 @@ BEGIN EVALFILE $*PROGRAM.parent.parent.child('Build.rakumod').absolute;
 my $b = Build.new;
 my Bool $is-win = $*DISTRO.is-win;
 my Bool $is-mac = $*KERNEL.name.lc eq 'darwin';
+my Bool $is-linux = $*KERNEL.name.lc eq 'linux';
 
 sub requirement-failed(Str:D $message) {
 	plan 1;
@@ -122,7 +126,7 @@ sub under(Str $path, IO::Path $prefix --> Bool) {
 	False
 }
 
-plan 2;
+plan ($is-linux ?? 3 !! 2);
 
 subtest 'a corrected environment wins only after a fresh configure' => {
 	plan 7;
@@ -231,8 +235,98 @@ subtest 'LIBRARY_PATH no longer costs the dependency its run path' => {
 	my @rpath = $b.build-rpath-dirs(%env);
 	is-deeply @rpath.List, ($libdir.Str,), 'build-rpath-dirs pins the LIBRARY_PATH prefix';
 	my @args = $b.cmake-configure-args($p.Str, 'unused', :rpath-dirs(@rpath));
-	my Str $rpath-arg = @args.first(*.starts-with('-DCMAKE_BUILD_RPATH='));
-	ok $rpath-arg.defined, 'cmake-configure-args carries it';
-	is load(build-p('pinned', %env, $rpath-arg)), '42',
+	my @rpath-args = @args.grep({ .starts-with('-DCMAKE_') && .contains('RPATH') });
+	ok @rpath-args.grep(*.ends-with($libdir.Str)).elems == 1,
+		'cmake-configure-args carries the dependency directory once';
+	is load(build-p('pinned', %env, |@rpath-args)), '42',
 		'with LIBRARY_PATH set and the pinned run path, the library loads';
 };
+
+if $is-linux {
+	subtest 'staged Linux libraries share one core before and after the build tree moves' => {
+		plan 3;
+		my IO::Path $prefix = $root.add('external-dependency');
+		install-dep('external', "int dep_value(void) \{ return 42; }\n",
+			:kind<SHARED>, :$prefix);
+
+		my IO::Path $vendor = $root.add('vendor').&{ .mkdir; $_ };
+		$vendor.add('CMakeLists.txt').spurt: q:to/CMAKE/;
+			cmake_minimum_required(VERSION 3.21)
+			project(staged C)
+			find_library(DEP dep REQUIRED)
+			add_library(nn-xxt-core SHARED core.c)
+			set_target_properties(nn-xxt-core PROPERTIES SOVERSION 3)
+			target_link_directories(nn-xxt-core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+			target_link_libraries(nn-xxt-core PRIVATE "${DEP}")
+			add_library(nn-xxt-full SHARED full.c)
+			target_link_libraries(nn-xxt-full PRIVATE nn-xxt-core)
+			CMAKE
+		$vendor.add('core.c').spurt: q:to/C/;
+			int dep_value(void);
+			static int state;
+			void nn_xxt_set_state(int value) { state = value; }
+			int nn_xxt_core_value(void) { return state + dep_value(); }
+			C
+		$vendor.add('full.c').spurt: q:to/C/;
+			void nn_xxt_set_state(int value);
+			int nn_xxt_core_value(void);
+			int nn_xxt_full_value(void) {
+				nn_xxt_set_state(17);
+				return nn_xxt_core_value();
+			}
+			C
+
+		my %env = base-env;
+		%env<CMAKE_PREFIX_PATH> = $prefix.Str;
+		my Str $core = 'libnn-xxt-core.so.3';
+		my Str $full = 'libnn-xxt-full.so';
+		sub build-and-stage(IO::Path $build, IO::Path $stage, @configure) {
+			for @configure, ('cmake', '--build', $build.Str) -> @cmd {
+				my %r = capture(@cmd, :%env);
+				die "build {$build.basename}: {@cmd.join(' ')} failed:\n%r<err>"
+					unless %r<exitcode> == 0;
+			}
+			$stage.mkdir;
+			$build.add($_).copy($stage.add($_)) for $core, $full;
+			my %link = capture(('ln', '-s', $core, $stage.add('libnn-xxt-core.so').Str));
+			die "staging core alias failed:\n%link<err>" unless %link<exitcode> == 0;
+		}
+
+		sub probe(IO::Path $stage --> List) {
+			my %load-env = base-env;
+			%load-env<NN_XXT_CORE> = $stage.add('libnn-xxt-core.so').Str;
+			%load-env<NN_XXT_FULL> = $stage.add($full).Str;
+			my Str $code = q:to/RAKU/;
+				use NativeCall;
+				sub nn_xxt_full_value(--> int32) is native(%*ENV<NN_XXT_FULL>) {*}
+				sub nn_xxt_core_value(--> int32) is native(%*ENV<NN_XXT_CORE>) {*}
+				say nn_xxt_full_value(), '|', nn_xxt_core_value();
+				.say for '/proc/self/maps'.IO.lines
+					.map({ .split(/\s+/, 6).tail })
+					.grep(*.ends-with('/libnn-xxt-core.so.3')).unique.sort;
+				RAKU
+			my %r = capture(($*EXECUTABLE.absolute, '-e', $code), :env(%load-env));
+			die "stage probe failed:\n%r<err>" unless %r<exitcode> == 0;
+			%r<out>.lines.List;
+		}
+
+		my IO::Path $old-build = $vendor.add('old-build');
+		my IO::Path $old-stage = $root.add('old-stage');
+		build-and-stage($old-build, $old-stage,
+			('cmake', '-B', $old-build.Str, '-S', $vendor.Str));
+		is-deeply probe($old-stage),
+			('59|42', |($old-build, $old-stage).map(*.add($core).resolve.Str).sort),
+			'ordinary build RPATH loads two core images with separate state';
+
+		my IO::Path $build = $vendor.add('build');
+		my IO::Path $stage = $root.add('stage');
+		build-and-stage($build, $stage, $b.cmake-configure-args($vendor.Str, $build.Str));
+		my @expected = ('59|59', $stage.add($core).resolve.Str);
+		is-deeply probe($stage), @expected.List,
+			'the staged installation uses one core while the build tree is present';
+
+		rename $vendor, $root.add('moved-vendor') or die 'could not move the vendor tree';
+		is-deeply probe($stage), @expected.List,
+			'the stage still finds the core and external dependency after moving the tree';
+	};
+}

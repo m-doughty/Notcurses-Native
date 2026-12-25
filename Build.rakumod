@@ -954,12 +954,9 @@ class Build does BinaryRecipe {
         (anything CMake- or meson-built, e.g. libdeflate), failing with
         "Library not loaded: @rpath/libdeflate.0.dylib"; on Linux every
         DT_NEEDED outside the loader's default directories. Entries in
-        CMAKE_BUILD_RPATH are recorded verbatim, so naming LIBRARY_PATH's
-        directories there puts back exactly what that filter removed.
-        (On Linux the run path is a DT_RUNPATH, which covers the staged
-        libraries' own dependencies, not those dependencies' dependencies
-        — those still need the loader's default path, ld.so.conf or
-        LD_LIBRARY_PATH, as for any program.) )
+        the explicit CMake run path restore what that filter removed.
+        Linux DT_RUNPATH covers direct dependencies. The loader uses
+        each requesting library's run path for its own dependencies. )
 	method build-rpath-dirs(%env, Bool :$windows = $*DISTRO.is-win --> List) {
 		return () if $windows;
 		my Str @dirs;
@@ -967,8 +964,7 @@ class Build does BinaryRecipe {
 			# Relative entries are relative to wherever the compiler ran;
 			# there is no meaningful run path to record for them.
 			next unless $entry.chars && $entry.IO.is-absolute;
-			# A CMake list separator inside a path cannot survive the
-			# single `-DCMAKE_BUILD_RPATH=a;b` argument.
+			# A semicolon inside a path would split the CMake list.
 			next if $entry.contains(';');
 			# Repeated and trailing separators collapsed (canonpath leaves
 			# `..` alone, so this never changes which directory is named).
@@ -979,12 +975,9 @@ class Build does BinaryRecipe {
 		@dirs.List
 	}
 
-    #|( The CMake configure command line for the source build: the
-        option set the CI release lanes build with, plus
-        C<-DCMAKE_BUILD_RPATH=…> (one argument, C<;>-separated as CMake
-        lists are) when build-rpath-dirs found directories to pin. )
+    #| Return the CMake configure arguments for a source build.
 	method cmake-configure-args(Str $vendor, Str $build-dir,
-								:@rpath-dirs --> List) {
+	                           :@rpath-dirs, Str :$os = $*KERNEL.name.lc --> List) {
 		my @args = (
 			'cmake', '-B', $build-dir, '-S', $vendor,
 			'-DUSE_MULTIMEDIA=ffmpeg',
@@ -997,7 +990,66 @@ class Build does BinaryRecipe {
 			'-DUSE_STATIC=OFF',
 			'-DCMAKE_BUILD_TYPE=Release',
 		);
-		@args.push: "-DCMAKE_BUILD_RPATH={@rpath-dirs.join(';')}" if @rpath-dirs;
+		if $os eq 'linux' {
+			# The copy of libnotcurses in the stage must load its sibling
+			# core. A build-tree run path can load a second core and split
+			# signal state between the init and stop calls.
+			my @project-dirs = @rpath-dirs ?? ($vendor, $build-dir).map(*.IO.resolve.Str) !! ();
+			my Str $sep = $*SPEC.dir-sep;
+			sub project-path(Str $path --> Bool) {
+				@project-dirs.first({
+					$path eq $_ || $path.starts-with($_ ~ $sep)
+				}).defined
+			}
+			sub crosses-project(Str $dir --> Bool) {
+				# Check ancestors before discarding `..` and follow any
+				# alias that could reach the project through another link.
+				my IO::Path @pending = $dir.IO;
+				my %seen;
+				while @pending {
+					my IO::Path $part = @pending.pop;
+					my Str $absolute = $part.absolute;
+					next if %seen{$absolute}:exists;
+					%seen{$absolute} = True;
+					return True if project-path($absolute) || project-path($part.resolve.Str);
+					my IO::Path $parent = $absolute.IO.parent;
+					if $part.l {
+						my $link = run 'readlink', $absolute, :out;
+						my Str $target = $link.out.slurp(:close).chomp;
+						die "Could not read dependency symlink $absolute"
+							unless $link.exitcode == 0;
+						@pending.push: IO::Path.new($target, :CWD($parent));
+					}
+					@pending.push: $parent if $parent.absolute ne $absolute;
+				}
+				False
+			}
+			my Str @external;
+			for @rpath-dirs -> Str $dir {
+				next unless $dir.chars;
+				my Str $resolved = $dir.IO.resolve.Str;
+				next if project-path($resolved);
+				# A symlink through the vendor tree can disappear once
+				# the build is staged. Pin the external directory itself.
+				my Str $entry = crosses-project($dir) ?? $resolved !! $dir;
+				die "Cannot encode $entry in the Linux run path. "
+				  ~ "Use a dependency directory with no colons or semicolons in its resolved path."
+					if $entry.contains(':') || $entry.contains(';');
+				@external.push: $entry unless @external.first(* eq $entry).defined;
+			}
+			# CMake adds external link directories after the explicit
+			# entries. Spelling out LIBRARY_PATH entries also keeps the
+			# directories that CMake treats as implicit to the compiler.
+			my Str $runpath = ('$ORIGIN', |@external).join(';');
+			@args.append(
+				'-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON',
+				"-DCMAKE_INSTALL_RPATH=$runpath",
+				'-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON',
+			);
+		}
+		elsif @rpath-dirs {
+			@args.push: "-DCMAKE_BUILD_RPATH={@rpath-dirs.join(';')}";
+		}
 		@args.List
 	}
 
@@ -1152,8 +1204,8 @@ class Build does BinaryRecipe {
 		# an unpatched notcurses), dyld picks Homebrew's library before
 		# ours and our vendored code (including any local patches) is
 		# silently shadowed. Baking the absolute paths in eliminates
-		# dyld's discretion. Linux/glibc has no equivalent RPATH-vs-path
-		# conflict so this is macOS-only.
+		# dyld's discretion. The Linux build already uses a sibling
+		# run path and keeps the ELF dependency names intact.
 		if $os ~~ /darwin/ {
 			self!rewrite-macos-install-names($stage, $build-dir);
 		}
@@ -1267,8 +1319,8 @@ class Build does BinaryRecipe {
 		# the image actually blitting still holds NULL → jump-to-zero
 		# segfault on the first pixel blit. One real file plus
 		# symlinks keeps every path the same image (exactly the layout
-		# the prebuilt archives ship). Linux ld.so dedupes by SONAME
-		# so it never hit this, but gets the same layout for hygiene.
+		# the prebuilt archives ship). Linux also needs one inode for
+		# all aliases when a caller explicitly loads a path.
 		my %links;      # alias basename => real-file basename
 		self!find-lib-walk($dir, $lib, $ext, $stage, %links);
 		for %links.kv -> Str $alias, Str $target {
