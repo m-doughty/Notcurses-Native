@@ -31,12 +31,15 @@ my constant OPEN-SYM  = $*DISTRO.is-win ?? '_open'  !! 'open';
 sub dup(int32 --> int32) is native(&libc-name) is symbol(DUP-SYM) { * }
 sub dup2(int32, int32 --> int32) is native(&libc-name) is symbol(DUP2-SYM) { * }
 sub open_c(Str, int32 --> int32) is native(&libc-name) is symbol(OPEN-SYM) { * }
+sub close_c(int32 --> int32) is native(&libc-name) is symbol('close') { * }
 sub fopen(Str, Str --> Pointer) is native(&libc-name) is export { * }
 
 # $*DISTRO.is-win, not a /win/ match on the kernel name: "darwin"
 # contains "win", so macOS used to open a file literally called NUL in
 # the working directory and hand notcurses that instead of /dev/null.
-my $null-path = $*DISTRO.is-win ?? 'NUL' !! '/dev/null';
+# INIT reads the path before the module's mainline runs.
+my constant NULL-PATH = $*DISTRO.is-win ?? 'NUL' !! '/dev/null';
+my constant O_WRONLY = 1;
 
 # Skipped entirely on Windows. MoarVM keeps its own private CRT descriptor
 # table, and dup2()-ing beneath it silently costs us the TAP stream: every xt
@@ -52,28 +55,43 @@ my $null-path = $*DISTRO.is-win ?? 'NUL' !! '/dev/null';
 # all, and the redirect silently does nothing.
 INIT {
 	unless $*DISTRO.is-win {
-		my int32 $saved-stdout = dup(1);
-		my int32 $null-fd = open_c($null-path, 1);
-		dup2($null-fd, 1);
-		dup2($null-fd, 2);
+		my int32 $saved-stdout = -1;
+		my int32 $null-fd = -1;
+		LEAVE {
+			close_c($null-fd) if $null-fd >= 0;
+			close_c($saved-stdout) if $saved-stdout >= 0;
+		}
+		$saved-stdout = dup(1);
+		die 'Test::Helper could not save stdout' if $saved-stdout < 0;
+		$null-fd = open_c(NULL-PATH, O_WRONLY);
+		die "Test::Helper could not open {NULL-PATH} for writing" if $null-fd < 0;
 
-		# Reroute $*OUT to saved fd via fd-backed path
-		my Bool $rerouted = False;
+		# Open the TAP stream before touching stdout, without truncating
+		# an inherited regular file. The native opens above occupy fd 2
+		# if it was inherited closed, so the TAP handle cannot take it.
+		my IO::Handle $tap-output;
 		for "/dev/fd/$saved-stdout", "/proc/self/fd/$saved-stdout" -> $path {
-			if $path.IO.e {
-				try {
-					$*OUT = open($path, :w);
-					$rerouted = True;
-					last;
-				}
+			with try open($path, :mode<wo>, :append) {
+				$tap-output = $_;
+				last;
 			}
 		}
 
-		# Last resort: restore fd 1 directly. Notcurses escape sequences may
-		# leak on some platforms, but tests will at least produce output.
-		unless $rerouted {
-			dup2($saved-stdout, 1);
+		# A socket-backed stdout cannot be reopened on Linux. In that
+		# case keep fd 1 available for TAP and redirect stderr alone.
+		if $tap-output.defined {
+			die 'Test::Helper could not redirect stdout' unless dup2($null-fd, 1) == 1;
 		}
+		unless dup2($null-fd, 2) == 2 {
+			my Bool $restored = !$tap-output.defined || dup2($saved-stdout, 1) == 1;
+			die ($restored ?? 'Test::Helper could not redirect stderr'
+				!! 'Test::Helper could not redirect stderr or restore stdout');
+		}
+		# Either spare may have occupied an inherited closed fd 2.
+		# Its ownership now belongs to the redirected stderr.
+		$null-fd = -1 if $null-fd == 2;
+		$saved-stdout = -1 if $saved-stdout == 2;
+		$*OUT = $tap-output if $tap-output.defined;
 	}
 }
 
@@ -81,8 +99,8 @@ INIT {
 # through a Scalar container, and a NativeCall site whose first call
 # gets an undefined pointer that way passes NULL on every later call.
 my sub open-null-device(Str:D $caller --> Pointer) {
-	my Pointer $devnull = fopen($null-path, 'w');
-	die "$caller: could not open $null-path for writing"
+	my Pointer $devnull = fopen(NULL-PATH, 'w');
+	die "$caller: could not open {NULL-PATH} for writing"
 		unless $devnull.defined && +$devnull;
 	$devnull
 }

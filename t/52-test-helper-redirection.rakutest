@@ -1,0 +1,139 @@
+use Test;
+use lib $*PROGRAM.parent.parent.add('lib').Str;
+use Notcurses::Native::Test::Headless;
+
+my Bool $windows = $*DISTRO.is-win;
+my Bool $inspect-fds = $*KERNEL.name.lc eq 'linux' && (so '/proc/self/fd'.IO.d);
+plan ($windows ?? 2 !! 4);
+
+sub check-redirection(Str:D $closed) {
+	plan 5;
+	my IO::Path $root = $*TMPDIR.add("nn-test-helper-{$*PID}-{(^2**31).pick}");
+	my IO::Path $work = $root.add('cwd');
+	my IO::Path $fixture = $root.add('child.raku');
+	my IO::Path $stdout = $root.add('stdout.txt');
+	$work.mkdir;
+	LEAVE {
+		.unlink for $work.dir;
+		$work.rmdir;
+		$fixture.unlink if $fixture.e;
+		$stdout.unlink if $stdout.e;
+		$root.rmdir;
+	}
+
+	# Read the helper before closing descriptors. A regular import can
+	# reuse fd 2 for its precomp file before the helper reaches INIT.
+	my Str $load = $closed.chars ?? q:to/LOAD/ !! 'use Notcurses::Native::Test::Helper;';
+		use MONKEY-SEE-NO-EVAL;
+		use Notcurses::Native::Types;
+		my Str $helper-source = %*ENV<NN_TEST_HELPER_SOURCE>.IO.slurp;
+		sub posix-close(int32 --> int32)
+			is native(&libc-name) is symbol('close') { * }
+		for %*ENV<NN_TEST_HELPER_CLOSED_FDS>.words -> $fd {
+			die "could not close descriptor $fd for the fixture"
+				unless posix-close($fd.Int) == 0;
+		}
+		EVAL $helper-source;
+		LOAD
+	$fixture.spurt(q:to/RAKU/.subst('###LOAD###', $load));
+		use Test;
+		use NativeCall;
+		use Notcurses::Native::Str;
+		###LOAD###
+
+		sub posix-write(int32, Str, size_t --> ssize_t)
+			is native(&libc-name) is symbol('write') { * }
+		sub win-standard-handle(uint32 --> Pointer)
+			is native('kernel32') is symbol('GetStdHandle') { * }
+		sub win-write(Pointer, Str, uint32, uint32 is rw, Pointer --> int32)
+			is native('kernel32') is symbol('WriteFile') { * }
+
+		sub write-native(Int:D $fd, Str:D $text --> Int:D) {
+			my Int $bytes = $text.encode.bytes;
+			unless $*DISTRO.is-win {
+				return posix-write($fd, $text, $bytes);
+			}
+			my uint32 $id = $fd == 1 ?? 0xFFFF_FFF5 !! 0xFFFF_FFF4;
+			my uint32 $written = 0;
+			win-write(win-standard-handle($id), $text, $bytes, $written, Pointer)
+				?? $written !! -1
+		}
+
+		my Bool $inspect-fds = $*KERNEL.name.lc eq 'linux' && (so '/proc/self/fd'.IO.d);
+		my Str $native-out = "native stdout\n";
+		my Str $native-err = "native stderr\n";
+		my Int $out-count = write-native(1, $native-out);
+		my Int $err-count = write-native(2, $native-err);
+		plan ($inspect-fds ?? 4 !! 2);
+		is $out-count, $native-out.encode.bytes, 'native stdout accepts the full write';
+		is $err-count, $native-err.encode.bytes, 'native stderr accepts the full write';
+		if $inspect-fds {
+			for 1, 2 -> $fd {
+				is "/proc/self/fd/$fd".IO.resolve.Str, '/dev/null'.IO.resolve.Str,
+					"descriptor $fd points to the null device";
+			}
+		}
+		RAKU
+
+	# A file lets POSIX reopen stdout and exposes accidental truncation.
+	$stdout.spurt("existing output\n");
+	my $sink = $stdout.open(:a);
+	my $lib = $*PROGRAM.parent.parent.add('lib').absolute;
+	my $child = Proc::Async.new($*EXECUTABLE.absolute, '-I', $lib, $fixture.absolute);
+	$child.bind-stdout($sink);
+	my Str $stderr = '';
+	$child.stderr.tap(-> $chunk { $stderr ~= $chunk });
+	my %env = %*ENV;
+	%env<NN_TEST_HELPER_CLOSED_FDS> = $closed;
+	%env<NN_TEST_HELPER_SOURCE> = $lib.IO.add('Notcurses/Native/Test/Helper.rakumod').Str;
+	my $done = $child.start(:cwd($work.absolute), :ENV(%env));
+	await Promise.anyof($done, Promise.in(60));
+	my Bool $timed-out = $done.status ~~ Planned;
+	$child.kill(SIGKILL) if $timed-out;
+	my $result = try await $done;
+	$sink.close;
+
+	nok $timed-out, 'helper child finishes within the deadline';
+	ok $result.defined && $result.exitcode == 0 && $result.signal == 0,
+		'helper child exits cleanly' or diag $stderr;
+	my @expected = 'existing output';
+	@expected.push('native stdout') if $windows;
+	@expected.append(
+		($inspect-fds ?? '1..4' !! '1..2'),
+		'ok 1 - native stdout accepts the full write',
+		'ok 2 - native stderr accepts the full write',
+	);
+	if $inspect-fds {
+		@expected.append(
+			'ok 3 - descriptor 1 points to the null device',
+			'ok 4 - descriptor 2 points to the null device',
+		);
+	}
+	is $stdout.slurp.subst("\r\n", "\n", :g), @expected.join("\n") ~ "\n",
+		'parent receives intact TAP and the platform-specific native stdout';
+	is $stderr.subst("\r\n", "\n", :g), ($windows ?? "native stderr\n" !! ''),
+		'parent receives the platform-specific native stderr';
+	is-deeply $work.dir.map(*.basename).List, (), 'no stray file was opened in the child directory';
+}
+
+subtest 'native output takes the platform path and TAP keeps its stream' => {
+	check-redirection('');
+};
+
+unless $windows {
+	subtest 'stderr can start closed' => { check-redirection('2') };
+	subtest 'stdin and stderr can both start closed' => { check-redirection('0 2') };
+}
+
+subtest 'the headless launcher still captures TAP' => {
+	plan 2;
+	my $run = run-headless-script(q:to/RAKU/);
+		use Test;
+		use Notcurses::Native::Test::Helper;
+		plan 1;
+		pass 'TAP reaches the launcher';
+		RAKU
+	ok !$run<timed-out> && $run<exitcode> == 0 && $run<signal> == 0,
+		"helper child exits cleanly ({describe-exit($run)})" or diag $run<err>;
+	is $run<out>, "1..1\nok 1 - TAP reaches the launcher\n", 'captured TAP is complete';
+};
