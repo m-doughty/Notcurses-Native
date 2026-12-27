@@ -1,6 +1,7 @@
 Revision history for Notcurses::Native
 
 {{$NEXT}}
+    - Prepare r23 binaries with a notcurses update that fixes mouse dragging.
     - Prepare r22 binaries with a notcurses update that handles pile allocation
       failures and corrects framebuffer accounting.
     - Copy whole native glyphs within clipped rectangles. Preserve glyphs
