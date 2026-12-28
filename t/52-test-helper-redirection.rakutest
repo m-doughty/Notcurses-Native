@@ -78,6 +78,8 @@ sub check-redirection(Str:D $closed) {
 	# A file lets POSIX reopen stdout and exposes accidental truncation.
 	$stdout.spurt("existing output\n");
 	my $sink = $stdout.open(:a);
+	# The inherited Windows handle writes at its current file position.
+	$sink.seek(0, SeekFromEnd) if $windows;
 	my $lib = $*PROGRAM.parent.parent.add('lib').absolute;
 	my $child = Proc::Async.new($*EXECUTABLE.absolute, '-I', $lib, $fixture.absolute);
 	$child.bind-stdout($sink);
