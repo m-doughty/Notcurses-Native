@@ -393,9 +393,9 @@
       "binaries": {
         "macos":   { "patterns": [],             "required": false },
         "linux":   { "patterns": ["libz.so.*"],  "required": true },
-        "windows": { "patterns": ["zlib1.dll"],  "required": true }
+        "windows": { "patterns": ["libz-1.dll", "zlib1.dll"], "required": true }
       },
-      "notes": "Pulled in by FFmpeg's --enable-zlib, which its PNG decoder hard-requires. Absent on macOS: Apple ships libz.1.dylib in /usr/lib, which stays dynamically linked and is never bundled. Not source-built anywhere: the Zlib licence asks only for its notice, zlib's ABI has been frozen for two decades, and every platform we target ships a maintained one."
+      "notes": "FFmpeg's PNG decoder requires zlib. Linux bundles the package manager's libz.so; macOS uses Apple's system libz.1.dylib. Both MSYS2 target zlib packages provide libz-1.dll and zlib1.dll. The Windows import walk selects the DLL names actually used by the build."
     },
 
     {

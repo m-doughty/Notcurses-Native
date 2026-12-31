@@ -2,8 +2,8 @@ name: bundle-dll
 description: >-
   Stage the three notcurses DLLs into `bundle/`, recursively walk
   MSYS2's ldd to copy sibling DLL deps into the same dir, then
-  belt-and-braces sweep for ffmpeg codec + text-rendering DLLs that
-  ldd sometimes misses on CLANGARM64.
+  sweep for known dependencies and walk PE imports with objdump
+  to pick up DLLs missed by ldd.
 
   Caller must already have:
     - notcurses built under $NOTCURSES_SRC_DIR/build/ (the value
@@ -220,17 +220,9 @@ runs:
         # Belt-and-braces sweep: some msystem variants (notably
         # CLANGARM64) have ldd failures that cause deps to be
         # silently missed. If the DLLs exist in one of the search
-        # dirs, copy them anyway — can't hurt (they're already
-        # dynamic deps somewhere in the graph), and catches the cases
-        # where ldd lies. Process each copied lib through
-        # process_deps for its own transitive deps.
-        #
-        # Names not found are silently skipped; that resilience is
-        # the point of the list, and it is also why the list has to
-        # be curated rather than left to grow. A stale entry costs
-        # nothing at runtime but is a lie about what the bundle
-        # contains, and the entries below were read as documentation
-        # more than once.
+        # dirs, copy them and use process_deps for their transitive
+        # deps. Names not found are skipped. The reachability audit
+        # rejects copied DLLs that nothing in the runtime graph uses.
         #
         # This list lost ~20 entries when the lane stopped installing
         # MSYS2's GPL ffmpeg and started source-building an
@@ -263,7 +255,7 @@ runs:
         # caller's extra search dir like the codec DLLs do), the
         # libiconv the latter and avcodec both import (source-built
         # too as of r11, and resolved from the same extra dir),
-        # winpthreads, zlib (ffmpeg --enable-zlib), and the three
+        # winpthreads, and the three
         # codec libraries the source-built chain still emits as DLLs —
         # libdeflate, libdav1d, libopus.
         #
@@ -303,6 +295,9 @@ runs:
         # are direct imports of libnotcurses-core, so the ldd walk
         # and the objdump backstop both reach them, and hardcoding
         # their SONAME majors here would rot on every ffmpeg bump.
+        # Discover zlib the same way: FFmpeg imports the DLL name it
+        # linked against. An installed alternate name could be unused,
+        # as zlib1.dll was in the r23 UCRT64 bundle.
         #
         # libunistring-2.dll left with the same broom that swept the
         # encoder tree: our pin (build-libunistring.sh, 1.4.x) has
@@ -323,7 +318,6 @@ runs:
             libncursesw6.dll libncurses6.dll \
             libunistring-5.dll libiconv-2.dll \
             libwinpthread-1.dll \
-            zlib1.dll \
             libdeflate.dll libdav1d-7.dll libopus-0.dll \
         ; do
           if [[ ! -f "bundle/$name" ]]; then

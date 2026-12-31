@@ -5,9 +5,8 @@ use Test;
 # THIRD-PARTY.md, LICENSES/ and third-party.json into it,
 # audit-third-party.sh gates the result, and assert-third-party-kit.sh
 # checks the kit made it into the archive. Each runs here against mock
-# packs whose file names are exactly those of the published r16
-# archives, one per release lane, and against broken packs that must
-# stop a lane.
+# packs based on the published r16 archives, one per release lane,
+# and against broken packs that must stop a lane.
 #
 # Why xt/ and not t/: the scripts need bash, jq, tar and zip, which an
 # end user's `zef install` — on Windows in particular, where t/ runs
@@ -30,8 +29,8 @@ my constant $REPO = 'https://github.com/m-doughty/Notcurses-Native';
 my constant $IJG = 'this software is based in part on the work of the independent jpeg group';
 my constant @KIT = <THIRD-PARTY.md third-party.json>;
 
-# The published r16 archives' files, less the kit the emitter writes.
-# The two packs of each family carry identical names.
+# File names based on the published r16 archives, less the kit.
+# The Windows default uses the DLL imported by r23 UCRT64.
 my %FAMILY-FILES =
 	macos => <
 		libavcodec.62.28.102.dylib libavdevice.62.3.102.dylib
@@ -67,7 +66,7 @@ my %FAMILY-FILES =
 		libnotcurses-core.dll libnotcurses-ffi.dll libnotcurses.dll
 		libnotcurses_native_shim.dll libnotcurses_native_shim.dll.srchash
 		libopus-0.dll libunistring-5.dll libwinpthread-1.dll
-		swresample-6.dll swscale-9.dll zlib1.dll
+		swresample-6.dll swscale-9.dll libz-1.dll
 	>;
 
 # The macOS packs' version aliases are symlinks (bundle-macos makes
@@ -320,6 +319,48 @@ for @PACKS -> %p {
 # ---------------------------------------------------------------- #
 
 my @WINDOWS = %FAMILY-FILES<windows>.list;
+my @WINDOWS-WITHOUT-ZLIB = @WINDOWS.grep(* ne 'libz-1.dll');
+
+for <libz-1.dll zlib1.dll> -> Str $dll {
+	subtest "Windows zlib attribution for $dll" => {
+		my IO::Path $dir = make-pack($work.add("with-$dll"), (|@WINDOWS-WITHOUT-ZLIB, $dll));
+		my %r = emit('windows', $dir);
+		is %r<exit>, 0, 'the emitter accepts this DLL alone' or diag %r<all>;
+		my %a = audit('windows', $dir);
+		is %a<exit>, 0, 'the audit accepts this DLL alone' or diag %a<all>;
+
+		if %r<exit> == 0 {
+			my Str $md = section($dir.add('THIRD-PARTY.md').slurp, 'zlib');
+			is-deeply listed($md, 'Files in this archive'), ($dll,), 'zlib lists the exact DLL';
+			ok $md.contains('`LICENSES/Zlib.txt`'), 'zlib cites its licence text';
+
+			my %json = Rakudo::Internals::JSON.from-json($dir.add('third-party.json').slurp);
+			my %zlib = %(%json<pack><components>.first(*.<id> eq 'zlib') // {});
+			is-deeply (%zlib<files> // []).List, ($dll,), 'pack block attributes only this DLL to zlib';
+		}
+	}
+}
+
+subtest 'both Windows zlib variants missing' => {
+	my IO::Path $dir = make-pack($work.add('no-zlib'), @WINDOWS-WITHOUT-ZLIB);
+	my %r = emit('windows', $dir);
+	isnt %r<exit>, 0, 'the emitter fails';
+	ok %r<all>.contains("'zlib' is required"), 'the emitter names zlib';
+	my %a = audit('windows', $dir);
+	isnt %a<exit>, 0, 'the audit fails';
+	ok %a<all>.contains("'zlib' is required"), 'the audit names zlib';
+}
+
+subtest 'unknown Windows zlib DLLs' => {
+	my @unknown = <libz-999.dll zlib999.dll>;
+	my IO::Path $dir = make-pack($work.add('unknown-zlib'), (|@WINDOWS, |@unknown));
+	my %a = audit('windows', $dir);
+	isnt %a<exit>, 0, 'the audit rejects unknown names with the required zlib present';
+	ok %a<all>.contains('are not described by'), 'the audit diagnoses unmatched files';
+	for @unknown -> Str $dll {
+		ok %a<all>.lines.first(*.trim eq $dll).defined, "the audit names $dll";
+	}
+}
 
 subtest 'a required library missing from the pack' => {
 	my IO::Path $dir = make-pack($work.add('no-unistring'), @WINDOWS.grep(* ne 'libunistring-5.dll'));

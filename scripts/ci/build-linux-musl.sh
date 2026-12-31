@@ -259,7 +259,9 @@ echo "--- shim symbols ---"
 shim_syms=$(nm -g --defined-only bundle/libnotcurses_native_shim.so)
 printf '%s\n' "$shim_syms"
 missing=0
+# Require both cell-copy entry points for legacy callers and v2 dispatch.
 for sym in notcurses_native_copy_cells \
+           notcurses_native_copy_cells_v2 \
            notcurses_native_reserve_terminal_guard \
            notcurses_native_arm_terminal_guard_owned \
            notcurses_native_disarm_terminal_guard_owned \
