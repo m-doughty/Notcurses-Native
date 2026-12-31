@@ -1,3 +1,5 @@
+[![Actions Status](https://github.com/m-doughty/Notcurses-Native/actions/workflows/ci.yml/badge.svg)](https://github.com/m-doughty/Notcurses-Native/actions)
+
 NAME
 ====
 

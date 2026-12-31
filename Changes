@@ -1,6 +1,8 @@
 Revision history for Notcurses::Native
 
 {{$NEXT}}
+
+0.9.0  2026-12-31T14:31:47Z
     - Prepare r24 binaries. Discover Windows zlib DLLs through the import
       walk so the bundle carries only the variants it uses.
     - Prepare r23 binaries with a notcurses update that fixes mouse dragging.
